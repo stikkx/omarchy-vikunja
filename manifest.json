@@ -13,7 +13,7 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "Vikunja Todos",
+    "displayName": "Todos",
     "description": "View, add, edit and complete tasks on Vikunja or a self-hosted Macro workspace; notifies on due dates",
     "category": "Productivity",
     "allowMultiple": false,

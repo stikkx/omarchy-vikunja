@@ -607,12 +607,12 @@ Panel {
     active: root.stats.overdue > 0
     dimmed: root.authState !== "signedIn"
     tooltipText: {
-      if (root.authState === "signedOut") return "Vikunja — not signed in"
-      if (!root.loaded) return "Vikunja"
+      if (root.authState === "signedOut") return "Todos — not signed in"
+      if (!root.loaded) return "Todos"
       var parts = [root.stats.due + " due today"]
       if (root.stats.overdue > 0) parts.push(root.stats.overdue + " overdue")
       parts.push(root.stats.open + " open")
-      var tip = "Vikunja — " + parts.join(" · ")
+      var tip = "Todos — " + parts.join(" · ")
       if (root.signedOutServers.length > 0)
         tip += "\nNot signed in: " + root.signedOutServers.map(function(s) { return root.serverName(s.url) }).join(", ")
       return tip

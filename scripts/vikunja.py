@@ -265,6 +265,8 @@ class VikunjaBackend(Backend):
     # -- commands
     def verify(self):
         user, _ = self.call("GET", "/user")
+        if not isinstance(user, dict):
+            raise ApiError("no Vikunja API at %s — wrong server URL or kind?" % self.server)
         return {"username": user.get("username", ""), "name": user.get("name", "")}
 
     def projects(self):
