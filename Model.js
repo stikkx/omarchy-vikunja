@@ -1,6 +1,11 @@
 // Model.js — pure helpers for the Vikunja widget: view filtering, sorting
 // and due-date labels. Tasks arrive pre-slimmed from scripts/vikunja.py
 // (due is a local ISO string or "").
+//
+// Several Vikunja instances can be configured. Every task and project is
+// tagged with its `server` (normalised base URL) by annotate(); ids are only
+// unique per server, so rows are identified by `key` = "<id>@<server>" and
+// project views are "p:<id>@<server>". A whole-server view is "s:<server>".
 
 .pragma library
 
@@ -25,8 +30,109 @@ function startOfDay(d) {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate())
 }
 
+// ------------------------------------------------------------- servers ---
+
+function normUrl(u) {
+  var s = String(u || "").trim().replace(/\/+$/, "")
+  if (s !== "" && !/^https?:\/\//.test(s)) s = "https://" + s
+  return s
+}
+
+function hostOf(url) {
+  return String(url || "").replace(/^https?:\/\//, "")
+}
+
+// Server types the helper understands: "vikunja" (Vikunja REST) or "macro"
+// (a self-hosted Macro workspace; its API lives under <server>/dss).
+var KINDS = ["vikunja", "macro"]
+
+function normKind(k) {
+  var s = String(k || "").trim().toLowerCase()
+  return KINDS.indexOf(s) >= 0 ? s : "vikunja"
+}
+
+// Settings → [{ name, url, kind, quickAddProjectId }]. Falls back to the
+// legacy single `serverUrl` setting; drops blanks and duplicate URLs.
+function normalizeServers(list, legacyUrl) {
+  var src = Array.isArray(list) && list.length > 0 ? list : (legacyUrl ? [{ url: legacyUrl }] : [])
+  var out = [], seen = {}
+  for (var i = 0; i < src.length; i++) {
+    var e = src[i]
+    if (typeof e === "string") e = { url: e }
+    if (!e) continue
+    var url = normUrl(e.url)
+    if (url === "" || seen[url]) continue
+    seen[url] = true
+    var qa = parseInt(e.quickAddProjectId, 10)
+    var qid = (isFinite(qa) && qa > 0) ? qa
+            : (typeof e.quickAddProjectId === "string" && e.quickAddProjectId.trim() !== "" && isNaN(qa)
+               ? e.quickAddProjectId.trim() : 0)
+    out.push({ name: String(e.name || "").trim(), url: url, kind: normKind(e.kind),
+               quickAddProjectId: qid })
+  }
+  return out
+}
+
+function kindOf(servers, url) {
+  for (var i = 0; i < servers.length; i++) if (servers[i].url === url) return servers[i].kind
+  return "vikunja"
+}
+
+// A project id can be a Vikunja number or a Macro UUID string; "0"/"" mean none.
+function hasId(v) {
+  return v !== 0 && v !== "" && v !== null && v !== undefined
+}
+
+function sameId(a, b) {
+  return String(a) === String(b)
+}
+
+function serverLabel(servers, url) {
+  for (var i = 0; i < servers.length; i++) {
+    if (servers[i].url === url) return servers[i].name !== "" ? servers[i].name : hostOf(url)
+  }
+  return hostOf(url)
+}
+
+// Copies helper results and tags them with their server.
+function annotate(items, server) {
+  var out = []
+  for (var i = 0; i < (items || []).length; i++) {
+    var o = Object.assign({}, items[i])
+    o.server = server
+    o.key = o.id + "@" + server
+    out.push(o)
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- views ---
+
+function projectView(server, id) {
+  return "p:" + id + "@" + server
+}
+
+// Project id encoded in a "p:<id>@<server>" view. Numbers stay numbers
+// (Vikunja), UUID strings stay strings (Macro); 0 means "not a project view".
 function projectIdOf(view) {
-  return view.indexOf("p:") === 0 ? parseInt(view.substring(2), 10) : 0
+  var s = String(view)
+  if (s.indexOf("p:") !== 0) return 0
+  s = s.substring(2)
+  var at = s.indexOf("@")
+  if (at > 0) s = s.substring(0, at)
+  var n = parseInt(s, 10)
+  return (!isNaN(n) && String(n) === s) ? n : s
+}
+
+// Server a view is scoped to ("" for Today/Week/All).
+function viewServerOf(view) {
+  view = String(view)
+  if (view.indexOf("s:") === 0) return view.substring(2)
+  if (view.indexOf("p:") === 0) {
+    var at = view.indexOf("@")
+    return at > 0 ? view.substring(at + 1) : ""
+  }
+  return ""
 }
 
 function inView(t, view, now) {
@@ -34,8 +140,11 @@ function inView(t, view, now) {
   if (view === "today") return due !== null && due <= endOfDay(now)
   if (view === "week") return due !== null && due <= endOfDay(now, 6)
   if (view === "all") return true
+  var srv = viewServerOf(view)
+  if (srv === "" || t.server !== srv) return false
+  if (view.indexOf("s:") === 0) return true
   var pid = projectIdOf(view)
-  return pid > 0 && t.project_id === pid
+  return hasId(pid) && sameId(t.project_id, pid)
 }
 
 // Dated tasks first by due date, then undated by priority, then id.
@@ -45,6 +154,7 @@ function compareTasks(a, b) {
   if (da && !db) return -1
   if (!da && db) return 1
   if (a.priority !== b.priority) return b.priority - a.priority
+  if (a.server !== b.server) return a.server < b.server ? -1 : 1
   return a.id - b.id
 }
 
@@ -113,41 +223,77 @@ function repeatLabel(t) {
   return "repeats"
 }
 
-function projectTitle(projects, id) {
+function projectTitle(projects, server, id) {
   for (var i = 0; i < projects.length; i++) {
-    if (projects[i].id === id) return projects[i].title
+    if (projects[i].server === server && sameId(projects[i].id, id)) return projects[i].title
   }
   return ""
 }
 
-// Projects in tree order with nested titles indented for the dropdown.
-function projectOptions(projects) {
-  var byParent = {}
+// One server's projects in tree order, nested titles indented.
+function serverProjectOptions(projects, server, baseDepth) {
+  var byParent = {}, mine = []
   for (var i = 0; i < projects.length; i++) {
     var p = projects[i]
+    if (p.server !== server) continue
+    mine.push(p)
     var key = String(p.parent_project_id || 0)
     if (!byParent[key]) byParent[key] = []
     byParent[key].push(p)
   }
   var out = []
+  function opt(p, depth) {
+    return { value: projectView(server, p.id), label: (depth > 0 ? "  ".repeat(depth) + "› " : "") + p.title, id: p.id }
+  }
   function walk(parent, depth) {
     var kids = byParent[String(parent)] || []
     kids.sort(function(a, b) { return (a.position - b.position) || a.title.localeCompare(b.title) })
     for (var j = 0; j < kids.length; j++) {
-      out.push({ value: "p:" + kids[j].id, label: (depth > 0 ? "  ".repeat(depth) + "› " : "") + kids[j].title, id: kids[j].id })
+      out.push(opt(kids[j], depth))
       walk(kids[j].id, depth + 1)
     }
   }
-  walk(0, 0)
+  walk(0, baseDepth || 0)
   // Orphans (parent archived / not visible) at the end.
   var seen = {}
   for (var k = 0; k < out.length; k++) seen[out[k].id] = true
-  for (var m = 0; m < projects.length; m++) {
-    if (!seen[projects[m].id]) out.push({ value: "p:" + projects[m].id, label: projects[m].title, id: projects[m].id })
+  for (var m = 0; m < mine.length; m++) {
+    if (!seen[mine[m].id]) out.push(opt(mine[m], baseDepth || 0))
   }
   return out
 }
 
-function allViews(projects) {
-  return VIRTUAL_VIEWS.concat(projectOptions(projects))
+// Dropdown options for all servers. With more than one server each group
+// starts with a whole-server entry ("s:<url>") named after the server.
+function projectOptions(projects, servers) {
+  if (servers.length <= 1) return servers.length === 1 ? serverProjectOptions(projects, servers[0].url, 0) : []
+  var out = []
+  for (var i = 0; i < servers.length; i++) {
+    out.push({ value: "s:" + servers[i].url, label: "▪ " + serverLabel(servers, servers[i].url) + " (all)" })
+    out = out.concat(serverProjectOptions(projects, servers[i].url, 1))
+  }
+  return out
+}
+
+function allViews(projects, servers) {
+  return VIRTUAL_VIEWS.concat(projectOptions(projects, servers))
+}
+
+// Which server a quick-add goes to when its text names a "+Project":
+// exact title matches beat prefix matches (like the helper's parser), and
+// among equals the preferred server wins. Returns "" when nothing matches.
+function routeQuickAdd(text, projects, preferredServer) {
+  var m = /(?:^|\s)\+(?:"([^"]+)"|(\S+))/.exec(String(text || ""))
+  if (!m) return ""
+  var name = (m[1] || m[2]).toLowerCase()
+  var exact = [], prefix = []
+  for (var i = 0; i < projects.length; i++) {
+    var t = String(projects[i].title || "").toLowerCase()
+    if (t === name) exact.push(projects[i])
+    else if (t.indexOf(name) === 0) prefix.push(projects[i])
+  }
+  var hits = exact.length > 0 ? exact : prefix
+  if (hits.length === 0) return ""
+  for (var j = 0; j < hits.length; j++) if (hits[j].server === preferredServer) return preferredServer
+  return hits[0].server
 }

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "stikkx.vikunja",
   "name": "Vikunja Todos",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "author": "stikkx",
   "license": "MIT",
-  "description": "Vikunja todo widget: today/week/project views, quick add with date magic, inline edit, due-date and reminder notifications with Done/Snooze actions",
+  "description": "Todo widget for Vikunja and Macro (one or more instances, merged): today/week/project views, quick add with date magic, inline edit, due-date and reminder notifications with Done/Snooze actions",
   "kinds": [
     "bar-widget"
   ],
@@ -14,11 +14,13 @@
   },
   "barWidget": {
     "displayName": "Vikunja Todos",
-    "description": "View, add, edit and complete Vikunja tasks; notifies on due dates",
+    "description": "View, add, edit and complete tasks on Vikunja or a self-hosted Macro workspace; notifies on due dates",
     "category": "Productivity",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
+      "servers": [],
+      "defaultServer": "",
       "serverUrl": "",
       "refreshIntervalSec": 120,
       "defaultView": "today",
@@ -31,16 +33,81 @@
       "badge": "due"
     },
     "schema": [
-      { "key": "serverUrl", "type": "string", "label": "Vikunja URL (e.g. https://vikunja.example.org)", "defaultValue": "" },
-      { "key": "refreshIntervalSec", "type": "number", "label": "Refresh interval (seconds)", "min": 30, "max": 3600, "step": 30, "defaultValue": 120 },
-      { "key": "defaultView", "type": "string", "label": "Default view (today|week|all)", "defaultValue": "today" },
-      { "key": "quickAddProjectId", "type": "number", "label": "Quick-add project ID in Today/Week/All views (0 = your Vikunja default project)", "min": 0, "max": 1000000, "step": 1, "defaultValue": 0 },
-      { "key": "quickAddDueToday", "type": "bool", "label": "Quick-added tasks without a date are due today", "defaultValue": true },
-      { "key": "defaultDueTime", "type": "string", "label": "Default due time (HH:MM)", "defaultValue": "17:00" },
-      { "key": "notify", "type": "bool", "label": "Notify on due dates and reminders", "defaultValue": true },
-      { "key": "notifyLeadMinutes", "type": "number", "label": "Notify minutes before due", "min": 0, "max": 1440, "step": 5, "defaultValue": 15 },
-      { "key": "digestTime", "type": "string", "label": "Daily digest time (HH:MM, empty = off)", "defaultValue": "08:30" },
-      { "key": "badge", "type": "string", "label": "Bar badge (due|open|off)", "defaultValue": "due" }
+      {
+        "key": "serverUrl",
+        "type": "string",
+        "label": "Vikunja URL — single-server fallback; add more servers in the panel (⚙)",
+        "defaultValue": ""
+      },
+      {
+        "key": "defaultServer",
+        "type": "string",
+        "label": "Default server for quick add (name or URL, empty = first)",
+        "defaultValue": ""
+      },
+      {
+        "key": "refreshIntervalSec",
+        "type": "number",
+        "label": "Refresh interval (seconds)",
+        "min": 30,
+        "max": 3600,
+        "step": 30,
+        "defaultValue": 120
+      },
+      {
+        "key": "defaultView",
+        "type": "string",
+        "label": "Default view (today|week|all)",
+        "defaultValue": "today"
+      },
+      {
+        "key": "quickAddProjectId",
+        "type": "number",
+        "label": "Quick-add project ID on the first server (0 = its Vikunja default project)",
+        "min": 0,
+        "max": 1000000,
+        "step": 1,
+        "defaultValue": 0
+      },
+      {
+        "key": "quickAddDueToday",
+        "type": "bool",
+        "label": "Quick-added tasks without a date are due today",
+        "defaultValue": true
+      },
+      {
+        "key": "defaultDueTime",
+        "type": "string",
+        "label": "Default due time (HH:MM)",
+        "defaultValue": "17:00"
+      },
+      {
+        "key": "notify",
+        "type": "bool",
+        "label": "Notify on due dates and reminders",
+        "defaultValue": true
+      },
+      {
+        "key": "notifyLeadMinutes",
+        "type": "number",
+        "label": "Notify minutes before due",
+        "min": 0,
+        "max": 1440,
+        "step": 5,
+        "defaultValue": 15
+      },
+      {
+        "key": "digestTime",
+        "type": "string",
+        "label": "Daily digest time (HH:MM, empty = off)",
+        "defaultValue": "08:30"
+      },
+      {
+        "key": "badge",
+        "type": "string",
+        "label": "Bar badge (due|open|off)",
+        "defaultValue": "due"
+      }
     ]
   }
 }

@@ -26,9 +26,23 @@ Panel {
 
   // ------------------------------------------------------------ settings ---
 
-  readonly property string serverUrl: {
-    var v = setting("serverUrl", "")
-    return (typeof v === "string" && v !== "") ? v.replace(/\/+$/, "") : ""
+  // Vikunja instances: `servers` = [{ name, url, quickAddProjectId? }].
+  // The legacy single `serverUrl` setting still works as a one-entry list.
+  readonly property var servers: {
+    var legacy = setting("serverUrl", "")
+    return Model.normalizeServers(setting("servers", []), typeof legacy === "string" ? legacy : "")
+  }
+  readonly property bool multiServer: servers.length > 1
+  readonly property string defaultServerSetting: String(setting("defaultServer", "") || "")
+  // Quick-add target outside project views: `defaultServer` (name or URL),
+  // else the first server.
+  readonly property string defaultServer: {
+    var want = defaultServerSetting.trim().toLowerCase()
+    for (var i = 0; i < servers.length; i++) {
+      if (want !== "" && (servers[i].name.toLowerCase() === want || servers[i].url.toLowerCase() === Model.normUrl(want).toLowerCase()))
+        return servers[i].url
+    }
+    return servers.length > 0 ? servers[0].url : ""
   }
   readonly property int refreshIntervalSec: clampInt(setting("refreshIntervalSec", 120), 30, 3600, 120)
   readonly property string defaultView: String(setting("defaultView", "today") || "today")
@@ -47,36 +61,99 @@ Panel {
 
   // --------------------------------------------------------------- state ---
 
-  property string authState: "unknown"   // unknown | signedIn | signedOut
-  property string username: ""
-  property bool busy: false
-  property bool loaded: false
-  property string lastError: ""
+  // Per server URL: { auth: unknown|signedIn|signedOut, username, busy,
+  // loaded, error, defaultProjectId }. Always reassigned (never mutated in
+  // place) so bindings see the change.
+  property var serverStates: ({})
   property string statusMsg: ""
+  // Tasks and projects of every server, tagged with .server and .key.
   property var projects: []
   property var tasks: []
-  property int vikunjaDefaultProjectId: 0
   property var now: new Date()
 
   property string view: ""
   property int cursor: 0
-  property int editingId: 0
-  property int confirmDeleteId: 0
+  property string editingKey: ""
+  property string confirmDeleteKey: ""
+  property string confirmRemoveUrl: ""
   property bool settingsOpen: false
-  property bool tokenEntryOpen: false
+  property string newServerKind: "vikunja"   // type picked in the add-server form
+  property string tokenServer: ""   // server whose token is being entered ("" = closed)
   property bool tokenBusy: false
   property string tokenError: ""
 
+  // Aggregates over all servers: signedIn when any server is.
+  readonly property string authState: {
+    var anyUnknown = false
+    for (var i = 0; i < servers.length; i++) {
+      var a = stateOf(servers[i].url).auth
+      if (a === "signedIn") return "signedIn"
+      if (a === "unknown") anyUnknown = true
+    }
+    return anyUnknown ? "unknown" : "signedOut"
+  }
+  readonly property bool loaded: servers.some(function(s) { return root.stateOf(s.url).loaded })
+  readonly property bool busy: servers.some(function(s) { return root.stateOf(s.url).busy })
+  readonly property var signedOutServers: servers.filter(function(s) { return root.stateOf(s.url).auth === "signedOut" })
+  readonly property string lastError: {
+    var out = []
+    for (var i = 0; i < servers.length; i++) {
+      var e = stateOf(servers[i].url).error
+      if (e) out.push(multiServer ? serverName(servers[i].url) + ": " + e : e)
+    }
+    return out.join("\n")
+  }
+
   readonly property string currentView: view !== "" ? view : defaultView
-  readonly property var views: Model.allViews(projects)
-  readonly property var projectOptions: Model.projectOptions(projects)
+  readonly property var views: Model.allViews(projects, servers)
+  readonly property var projectOptions: Model.projectOptions(projects, servers)
   readonly property var visibleTasks: Model.filterTasks(tasks, currentView, now)
   readonly property var stats: Model.counts(tasks, now)
-  readonly property int viewProjectId: Model.projectIdOf(currentView)
-  readonly property int addTargetProjectId: viewProjectId > 0 ? viewProjectId
-    : (quickAddProjectId > 0 ? quickAddProjectId : vikunjaDefaultProjectId)
-  readonly property bool editorFocused: addField.activeFocus || urlField.activeFocus || tokenField.activeFocus
-    || (editLoader.item !== null && editLoader.item.anyFocus === true)
+  readonly property var viewProjectId: Model.projectIdOf(currentView)
+  readonly property string viewServer: Model.viewServerOf(currentView)
+  readonly property bool scopedView: viewServer !== ""
+  readonly property var addTarget: quickAddTarget(addField.text)
+  readonly property bool editorFocused: addField.activeFocus || urlField.activeFocus || nameField.activeFocus
+    || tokenField.activeFocus || (editLoader.item !== null && editLoader.item.anyFocus === true)
+
+  function stateOf(url) {
+    return serverStates[url] || { auth: "unknown", username: "", busy: false, loaded: false, error: "", defaultProjectId: 0 }
+  }
+
+  function setState(url, patch) {
+    var next = Object.assign({}, serverStates)
+    next[url] = Object.assign({}, stateOf(url), patch)
+    serverStates = next
+  }
+
+  function serverName(url) {
+    return Model.serverLabel(servers, url)
+  }
+
+  function serverConf(url) {
+    for (var i = 0; i < servers.length; i++) if (servers[i].url === url) return servers[i]
+    return null
+  }
+
+  function isSignedIn(url) {
+    return stateOf(url).auth === "signedIn"
+  }
+
+  // Where a quick-add lands: the open project / server view, else the server
+  // owning a "+Project" in the text, else the default server.
+  function quickAddTarget(text) {
+    if (Model.hasId(viewProjectId)) return { server: viewServer, projectId: viewProjectId }
+    var server = scopedView ? viewServer : ""
+    if (server === "") server = Model.routeQuickAdd(text, projects.filter(function(p) { return root.isSignedIn(p.server) }), defaultServer)
+    if (server === "" || !isSignedIn(server)) {
+      server = isSignedIn(defaultServer) ? defaultServer : ""
+      for (var i = 0; server === "" && i < servers.length; i++) if (isSignedIn(servers[i].url)) server = servers[i].url
+    }
+    var conf = serverConf(server)
+    var pid = conf && Model.hasId(conf.quickAddProjectId) ? conf.quickAddProjectId
+      : (servers.length > 0 && server === servers[0].url && Model.hasId(quickAddProjectId) ? quickAddProjectId : stateOf(server).defaultProjectId)
+    return { server: server, projectId: pid }
+  }
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -131,118 +208,173 @@ Panel {
     }
   }
 
-  function run(cmd, payload, cb) {
+  function run(cmd, server, payload, cb) {
     var p = jobComponent.createObject(root, {
-      command: ["python3", "-I", helperPath(), cmd, root.serverUrl],
+      command: ["python3", "-I", helperPath(), cmd, server, "--kind=" + root.kindOf(server)],
       payload: payload ? JSON.stringify(payload) : "",
       callback: cb || null
     })
     p.running = true
   }
 
-  function handleError(res) {
+  function kindOf(url) {
+    return Model.kindOf(root.servers, url)
+  }
+
+  function handleError(server, res) {
     if (res.auth) {
-      root.authState = "signedOut"
-      root.lastError = ""
+      setState(server, { auth: "signedOut", error: "" })
+      dropServerData(server)
       return
     }
-    root.lastError = res.error || "Unknown error"
+    setState(server, { error: res.error || "Unknown error" })
+  }
+
+  function dropServerData(server) {
+    root.tasks = root.tasks.filter(function(t) { return t.server !== server })
+    root.projects = root.projects.filter(function(p) { return p.server !== server })
+    if (root.viewServer === server) root.view = ""
+    root.clampCursor()
   }
 
   // -------------------------------------------------------------- actions ---
 
   function checkAuth() {
-    if (root.serverUrl === "") { root.authState = "signedOut"; return }
-    run("status", null, function(res) {
-      if (!res.ok) { root.lastError = res.error || ""; return }
-      root.authState = res.signedIn ? "signedIn" : "signedOut"
-      root.username = res.username || ""
-      if (res.error) root.lastError = res.error
-      if (res.signedIn) root.refresh()
+    // Forget state (and data) of servers that were removed from settings.
+    var keep = {}, next = {}
+    for (var i = 0; i < root.servers.length; i++) keep[root.servers[i].url] = true
+    for (var u in root.serverStates) if (keep[u]) next[u] = root.serverStates[u]
+    root.serverStates = next
+    root.tasks = root.tasks.filter(function(t) { return keep[t.server] })
+    root.projects = root.projects.filter(function(p) { return keep[p.server] })
+    if (root.viewServer !== "" && !keep[root.viewServer]) root.view = ""
+    if (root.tokenServer !== "" && !keep[root.tokenServer]) root.tokenServer = ""
+    for (var j = 0; j < root.servers.length; j++) checkAuthFor(root.servers[j].url)
+  }
+
+  function checkAuthFor(server) {
+    run("status", server, null, function(res) {
+      if (!res.ok) { root.setState(server, { error: res.error || "" }); return }
+      root.setState(server, { auth: res.signedIn ? "signedIn" : "signedOut", username: res.username || "",
+                              error: res.error || "" })
+      if (res.signedIn) root.refreshServer(server)
     })
   }
 
   function refresh() {
-    if (root.authState === "signedOut") return
-    if (root.busy) return
-    root.busy = true
-    run("sync", null, function(res) {
-      root.busy = false
-      if (!res.ok) { root.handleError(res); return }
-      root.authState = "signedIn"
-      root.lastError = ""
-      root.projects = res.projects || []
-      root.tasks = res.tasks || []
-      root.vikunjaDefaultProjectId = res.defaultProjectId || 0
-      root.loaded = true
+    for (var i = 0; i < root.servers.length; i++) refreshServer(root.servers[i].url)
+  }
+
+  function refreshServer(server) {
+    var st = stateOf(server)
+    if (st.auth === "signedOut" || st.busy) return
+    setState(server, { busy: true })
+    run("sync", server, null, function(res) {
+      root.setState(server, { busy: false })
+      if (!root.serverConf(server)) return   // removed while syncing
+      if (!res.ok) { root.handleError(server, res); return }
+      root.setState(server, { auth: "signedIn", error: "", loaded: true, defaultProjectId: res.defaultProjectId || 0 })
+      root.projects = root.projects.filter(function(p) { return p.server !== server })
+        .concat(Model.annotate(res.projects, server))
+      root.tasks = root.tasks.filter(function(t) { return t.server !== server })
+        .concat(Model.annotate(res.tasks, server))
       root.now = new Date()
       root.clampCursor()
       // A view pointing at a deleted/archived project falls back.
-      if (root.viewProjectId > 0 && Model.projectTitle(root.projects, root.viewProjectId) === "") root.view = ""
+      if (root.viewServer === server && Model.hasId(root.viewProjectId)
+          && Model.projectTitle(root.projects, server, root.viewProjectId) === "") root.view = ""
     })
   }
 
   function notifyTick() {
-    if (!root.notifyEnabled || root.authState !== "signedIn") return
-    run("notify", { lead_minutes: root.notifyLeadMinutes, digest_time: root.digestTime }, function(res) {
-      if (!res.ok && res.auth) root.authState = "signedOut"
-      if (res.ok && (res.fired > 0 || res.digest)) root.refresh()
+    if (!root.notifyEnabled) return
+    for (var i = 0; i < root.servers.length; i++) {
+      if (isSignedIn(root.servers[i].url)) notifyServer(root.servers[i].url)
+    }
+  }
+
+  function notifyServer(server) {
+    run("notify", server, {
+      lead_minutes: root.notifyLeadMinutes,
+      digest_time: root.digestTime,
+      name: root.multiServer ? root.serverName(server) : ""
+    }, function(res) {
+      if (!res.ok && res.auth) root.handleError(server, res)
+      if (res.ok && (res.fired > 0 || res.digest)) root.refreshServer(server)
     })
   }
 
-  function openTokenPage() {
-    Quickshell.execDetached(["xdg-open", root.serverUrl + "/user/settings/api-tokens"])
+  function openTokenPage(server) {
+    var page = root.kindOf(server) === "macro"
+      ? server + "/app/settings/api-keys"
+      : server + "/user/settings/api-tokens"
+    Quickshell.execDetached(["xdg-open", page])
+  }
+
+  function startTokenEntry(server) {
+    root.tokenServer = server
+    root.tokenError = ""
+    Qt.callLater(function() { tokenField.forceActiveFocus() })
+  }
+
+  function closeTokenEntry() {
+    tokenField.text = ""
+    root.tokenServer = ""
+    root.tokenError = ""
   }
 
   // The token goes to the helper over stdin (never argv) and the field is
   // cleared as soon as it is sent.
   function submitToken(token) {
+    var server = root.tokenServer
     var t = String(token || "").trim()
+    if (server === "") return
     if (t === "") { root.tokenError = "Paste a token first"; return }
     root.tokenBusy = true
     root.tokenError = ""
-    run("set-token", { token: t }, function(res) {
+    run("set-token", server, { token: t }, function(res) {
       root.tokenBusy = false
       if (!res.ok) { root.tokenError = res.error || "Token check failed"; return }
-      root.tokenEntryOpen = false
-      root.authState = "signedIn"
-      root.username = res.username || ""
-      root.lastError = ""
-      root.statusMsg = "Signed in as " + root.username
+      root.setState(server, { auth: "signedIn", username: res.username || "", error: "" })
+      root.statusMsg = "Signed in to " + root.serverName(server) + " as " + (res.username || "?")
       statusClear.restart()
-      keyCatcher.forceActiveFocus()
-      root.refresh()
+      // Move on to the next server that still needs a token, if any.
+      var nextOut = root.servers.filter(function(s) { return s.url !== server && root.stateOf(s.url).auth === "signedOut" })
+      if (root.authState !== "signedIn" && nextOut.length > 0) root.startTokenEntry(nextOut[0].url)
+      else { root.tokenServer = ""; keyCatcher.forceActiveFocus() }
+      root.refreshServer(server)
     })
   }
 
-  function signOut() {
-    run("logout", null, function() {
-      root.authState = "signedOut"
-      root.tasks = []
-      root.projects = []
-      root.loaded = false
+  function signOut(server) {
+    run("logout", server, null, function() {
+      root.setState(server, { auth: "signedOut", username: "", loaded: false, error: "" })
+      root.dropServerData(server)
     })
   }
 
   function addTask(text) {
     var t = String(text || "").trim()
     if (t === "") return
+    var target = quickAddTarget(t)
+    if (target.server === "") { root.statusMsg = "Not signed in to any server"; statusClear.restart(); return }
     root.statusMsg = "Adding…"
-    run("add", {
+    run("add", target.server, {
       text: t,
-      project_id: root.addTargetProjectId,
+      project_id: target.projectId,
       default_due: root.quickAddDueToday ? "today" : "none",
       default_time: root.defaultDueTime
     }, function(res) {
-      if (!res.ok) { root.statusMsg = ""; root.handleError(res); return }
-      root.lastError = ""
-      var task = res.task
+      if (!res.ok) { root.statusMsg = ""; root.handleError(target.server, res); return }
+      root.setState(target.server, { error: "" })
+      var task = Model.annotate([res.task], target.server)[0]
       root.tasks = root.tasks.concat([task])
       var bits = ["Added “" + task.title + "”"]
       var due = Model.dueLabel(task, new Date())
       if (due !== "") bits.push(due)
-      var pt = Model.projectTitle(root.projects, task.project_id)
+      var pt = Model.projectTitle(root.projects, task.server, task.project_id)
       if (pt !== "") bits.push(pt)
+      if (root.multiServer) bits.push(root.serverName(task.server))
       if (!Model.inView(task, root.currentView, new Date())) bits.push("(not in this view)")
       root.statusMsg = bits.join(" · ")
       statusClear.restart()
@@ -251,7 +383,7 @@ Panel {
 
   function replaceTask(task) {
     var next = []
-    for (var i = 0; i < root.tasks.length; i++) next.push(root.tasks[i].id === task.id ? task : root.tasks[i])
+    for (var i = 0; i < root.tasks.length; i++) next.push(root.tasks[i].key === task.key ? task : root.tasks[i])
     root.tasks = next
   }
 
@@ -260,10 +392,10 @@ Panel {
     var target = !task.done
     var optimistic = Object.assign({}, task, { done: target })
     replaceTask(optimistic)
-    run("update", { id: task.id, done: target }, function(res) {
-      if (!res.ok) { replaceTask(task); root.handleError(res); return }
+    run("update", task.server, { id: task.id, done: target }, function(res) {
+      if (!res.ok) { replaceTask(task); root.handleError(task.server, res); return }
       // Repeating tasks come back undone with a new due date.
-      var saved = res.task
+      var saved = Model.annotate([res.task], task.server)[0]
       if (target && !saved.done) {
         root.statusMsg = "Done — next “" + saved.title + "” " + Model.dueLabel(saved, new Date())
         statusClear.restart()
@@ -274,28 +406,28 @@ Panel {
 
   function saveEdit(task, fields) {
     var payload = Object.assign({ id: task.id, default_time: root.defaultDueTime }, fields)
-    run("update", payload, function(res) {
-      if (!res.ok) { root.handleError(res); return }
-      root.lastError = ""
-      replaceTask(res.task)
-      root.editingId = 0
+    run("update", task.server, payload, function(res) {
+      if (!res.ok) { root.handleError(task.server, res); return }
+      root.setState(task.server, { error: "" })
+      replaceTask(Model.annotate([res.task], task.server)[0])
+      root.editingKey = ""
       keyCatcher.forceActiveFocus()
     })
   }
 
   function deleteTask(task) {
     if (!task) return
-    if (root.confirmDeleteId !== task.id) {
-      root.confirmDeleteId = task.id
+    if (root.confirmDeleteKey !== task.key) {
+      root.confirmDeleteKey = task.key
       root.statusMsg = "Press x again to delete “" + task.title + "”"
       confirmReset.restart()
       return
     }
-    root.confirmDeleteId = 0
-    run("delete", { id: task.id }, function(res) {
-      if (!res.ok) { root.handleError(res); return }
-      root.tasks = root.tasks.filter(function(t) { return t.id !== task.id })
-      if (root.editingId === task.id) root.editingId = 0
+    root.confirmDeleteKey = ""
+    run("delete", task.server, { id: task.id }, function(res) {
+      if (!res.ok) { root.handleError(task.server, res); return }
+      root.tasks = root.tasks.filter(function(t) { return t.key !== task.key })
+      if (root.editingKey === task.key) root.editingKey = ""
       root.statusMsg = "Deleted “" + task.title + "”"
       statusClear.restart()
       root.clampCursor()
@@ -303,7 +435,11 @@ Panel {
   }
 
   function openTask(task) {
-    Quickshell.execDetached(["xdg-open", task ? root.serverUrl + "/tasks/" + task.id : root.serverUrl])
+    var base = task ? task.server : (root.viewServer !== "" ? root.viewServer : root.defaultServer)
+    if (base === "") return
+    if (!task) { Quickshell.execDetached(["xdg-open", base]); return }
+    var url = root.kindOf(base) === "macro" ? base + "/app/task/" + task.id : base + "/tasks/" + task.id
+    Quickshell.execDetached(["xdg-open", url])
   }
 
   function cursorTask() {
@@ -317,7 +453,7 @@ Panel {
   function setView(v) {
     root.view = v
     root.cursor = 0
-    root.editingId = 0
+    root.editingKey = ""
   }
 
   function cycleView(dir) {
@@ -329,17 +465,60 @@ Panel {
 
   function startEdit(task) {
     if (!task) return
-    root.editingId = root.editingId === task.id ? 0 : task.id
+    root.editingKey = root.editingKey === task.key ? "" : task.key
   }
 
-  function persistServerUrl(url) {
+  // Writes the server list to shell.json as `servers` (migrating away from
+  // the legacy single `serverUrl`).
+  function persistServers(list) {
+    if (!(root.bar && bar.shell && bar.shell.updateEntryInline)) {
+      root.statusMsg = "Cannot save settings here — edit shell.json"
+      statusClear.restart()
+      return false
+    }
+    var payload = { id: root.moduleName }
+    var s = root.settings || {}
+    for (var k in s) if (k !== "serverUrl") payload[k] = s[k]
+    payload.servers = list.map(function(e) {
+      var o = { name: e.name, url: e.url }
+      if (e.kind && e.kind !== "vikunja") o.kind = e.kind
+      if (Model.hasId(e.quickAddProjectId)) o.quickAddProjectId = e.quickAddProjectId
+      return o
+    })
+    bar.shell.updateEntryInline(root.moduleName, payload)
+    return true
+  }
+
+  function addServer(name, url, kind) {
+    var u = Model.normUrl(url)
+    if (u === "") { root.statusMsg = "Enter the server URL"; statusClear.restart(); return false }
+    if (root.serverConf(u)) { root.statusMsg = root.serverName(u) + " is already configured"; statusClear.restart(); return false }
+    var k = Model.normKind(kind)
+    var ok = persistServers(root.servers.concat([{ name: String(name || "").trim(), url: u, kind: k, quickAddProjectId: 0 }]))
+    if (ok) Qt.callLater(function() { root.startTokenEntry(u) })
+    return ok
+  }
+
+  // Two clicks, like delete. Also forgets the stored token.
+  function removeServer(url) {
+    if (root.confirmRemoveUrl !== url) {
+      root.confirmRemoveUrl = url
+      confirmReset.restart()
+      return
+    }
+    root.confirmRemoveUrl = ""
+    run("logout", url, null, null)
+    persistServers(root.servers.filter(function(s) { return s.url !== url }))
+  }
+
+  function setDefaultServer(url) {
     if (!(root.bar && bar.shell && bar.shell.updateEntryInline)) return
     var payload = { id: root.moduleName }
     var s = root.settings || {}
     for (var k in s) payload[k] = s[k]
-    payload.serverUrl = String(url).trim().replace(/\/+$/, "")
+    var conf = root.serverConf(url)
+    payload.defaultServer = conf && conf.name !== "" ? conf.name : url
     bar.shell.updateEntryInline(root.moduleName, payload)
-    Qt.callLater(root.checkAuth)
   }
 
   // --------------------------------------------------------------- timers ---
@@ -371,27 +550,30 @@ Panel {
   Timer {
     id: confirmReset
     interval: 3000
-    onTriggered: { root.confirmDeleteId = 0; root.statusMsg = "" }
+    onTriggered: { root.confirmDeleteKey = ""; root.confirmRemoveUrl = ""; root.statusMsg = "" }
   }
 
 
   onOpenedChanged: {
     if (opened) {
       root.now = new Date()
-      if (root.authState === "signedIn") root.refresh()
-      else if (root.authState === "signedOut") {
-        root.checkAuth()
-        Qt.callLater(function() { tokenField.forceActiveFocus() })
-      }
+      root.refresh()
+      // Re-check servers that were signed out (a token may have been added
+      // from the terminal); offer token entry when nothing is signed in.
+      for (var i = 0; i < root.signedOutServers.length; i++) root.checkAuthFor(root.signedOutServers[i].url)
+      if (root.authState === "signedOut" && root.signedOutServers.length > 0)
+        root.startTokenEntry(root.signedOutServers[0].url)
     } else {
-      root.editingId = 0
+      root.editingKey = ""
       root.settingsOpen = false
-      root.tokenEntryOpen = false
-      tokenField.text = ""
+      root.confirmRemoveUrl = ""
+      root.closeTokenEntry()
     }
   }
 
-  onServerUrlChanged: if (root.authState !== "unknown") checkAuth()
+  // Re-check auth whenever the configured server list changes.
+  readonly property string serversSignature: JSON.stringify(servers.map(function(s) { return s.url }))
+  onServersSignatureChanged: checkAuth()
 
   // ------------------------------------------------------------------ IPC ---
 
@@ -430,7 +612,10 @@ Panel {
       var parts = [root.stats.due + " due today"]
       if (root.stats.overdue > 0) parts.push(root.stats.overdue + " overdue")
       parts.push(root.stats.open + " open")
-      return "Vikunja — " + parts.join(" · ")
+      var tip = "Vikunja — " + parts.join(" · ")
+      if (root.signedOutServers.length > 0)
+        tip += "\nNot signed in: " + root.signedOutServers.map(function(s) { return root.serverName(s.url) }).join(", ")
+      return tip
     }
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) {
@@ -467,7 +652,7 @@ Panel {
       onDeleteRequested: root.deleteTask(root.cursorTask())
       onTabRequested: function(dir) { addField.forceActiveFocus() }
       onCloseRequested: {
-        if (root.editingId !== 0) root.editingId = 0
+        if (root.editingKey !== "") root.editingKey = ""
         else root.close()
       }
       onTextKey: function(t) {
@@ -511,12 +696,13 @@ Panel {
             width: parent.width
             title: "Todos"
             meta: {
-              if (root.serverUrl === "") return "Set your Vikunja server URL below"
-              if (root.authState === "signedOut") return "Not signed in to " + root.serverUrl.replace(/^https?:\/\//, "")
+              if (root.servers.length === 0) return "Add your server below"
+              if (root.authState === "signedOut") return "Not signed in"
               if (!root.loaded) return root.busy ? "Loading…" : "Connecting…"
               var parts = [root.stats.due + " due today"]
               if (root.stats.overdue > 0) parts.push(root.stats.overdue + " overdue")
               parts.push(root.stats.open + " open")
+              if (root.multiServer) parts.push(root.servers.length + " servers")
               return parts.join(" · ")
             }
             foreground: root.foreground
@@ -542,7 +728,7 @@ Panel {
                 }
                 PanelActionButton {
                   iconText: ""
-                  tooltipText: "Open Vikunja"
+                  tooltipText: "Open in browser"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   onClicked: root.openTask(null)
@@ -569,16 +755,57 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          // ---- signed out -------------------------------------------------
+          // ---- signed-out servers (when something else is signed in) ------
+          Repeater {
+            model: root.authState === "signedIn" ? root.signedOutServers : []
+            Row {
+              required property var modelData
+              width: column.width
+              spacing: Style.space(8)
+              visible: root.tokenServer !== modelData.url
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - signInBtn.width - parent.spacing
+                textFormat: Text.PlainText
+                text: root.serverName(modelData.url) + " — not signed in"
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                elide: Text.ElideRight
+              }
+              Button {
+                id: signInBtn
+                text: "Enter token"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.startTokenEntry(modelData.url)
+              }
+            }
+          }
+
+          // ---- token entry ------------------------------------------------
           Column {
             width: parent.width
             spacing: Style.space(8)
-            visible: root.authState === "signedOut" || root.tokenEntryOpen
+            visible: root.tokenServer !== ""
 
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: "1. Create token opens Vikunja → Settings → API Tokens. Give it permissions for projects, tasks and labels.\n2. Paste the token below and press Enter. It is checked, then stored in your GNOME keyring (not in shell.json)."
+              text: "Sign in to " + root.serverName(root.tokenServer)
+                + (root.multiServer ? " (" + Model.hostOf(root.tokenServer) + ")" : "")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.bold: true
+              elide: Text.ElideRight
+            }
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.kindOf(root.tokenServer) === "macro"
+                ? "1. Create token opens Macro → Settings → API Keys.\n2. Paste the key (mak_…) below and press Enter. It is checked, then stored in your GNOME keyring (not in shell.json)."
+                : "1. Create token opens Vikunja → Settings → API Tokens. Give it permissions for projects, tasks and labels.\n2. Paste the token below and press Enter. It is checked, then stored in your GNOME keyring (not in shell.json)."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -589,11 +816,12 @@ Panel {
               width: parent.width
               password: true
               enabled: !root.tokenBusy
-              placeholderText: "Paste API token (tk_…) and press Enter"
+              placeholderText: root.kindOf(root.tokenServer) === "macro"
+                ? "Paste API key (mak_…) and press Enter"
+                : "Paste API token (tk_…) and press Enter"
               onAccepted: { var t = text; text = ""; root.submitToken(t) }
               Keys.onEscapePressed: function(event) {
-                text = ""
-                root.tokenEntryOpen = false
+                root.closeTokenEntry()
                 keyCatcher.forceActiveFocus()
                 event.accepted = true
               }
@@ -621,14 +849,13 @@ Panel {
                 text: "Create token"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
-                onClicked: root.openTokenPage()
+                onClicked: root.openTokenPage(root.tokenServer)
               }
               Button {
-                visible: root.tokenEntryOpen && root.authState === "signedIn"
                 text: "Cancel"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
-                onClicked: { tokenField.text = ""; root.tokenEntryOpen = false }
+                onClicked: root.closeTokenEntry()
               }
             }
           }
@@ -644,8 +871,11 @@ Panel {
               width: parent.width
               foreground: root.foreground
               placeholderText: {
-                var pt = Model.projectTitle(root.projects, root.addTargetProjectId)
-                return "Add to " + (pt !== "" ? pt : "default project") + " — tomorrow 9:00 !3 *label +project"
+                var tg = root.addTarget
+                var pt = Model.projectTitle(root.projects, tg.server, tg.projectId)
+                var where = (pt !== "" ? pt : "default project")
+                if (root.multiServer && tg.server !== "") where = root.serverName(tg.server) + " › " + where
+                return "Add to " + where + " — tomorrow 9:00 !3 *label +project"
               }
               onAccepted: {
                 root.addTask(text)
@@ -683,7 +913,7 @@ Panel {
                 anchors.verticalCenter: parent.verticalCenter
                 focusable: false
                 options: Model.VIRTUAL_VIEWS
-                value: root.viewProjectId > 0 ? "" : root.currentView
+                value: root.scopedView ? "" : root.currentView
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
@@ -697,7 +927,7 @@ Panel {
                 showLabel: false
                 fontFamily: root.fontFamily
                 options: [{ value: "", label: "Project…" }].concat(root.projectOptions)
-                value: root.viewProjectId > 0 ? root.currentView : ""
+                value: root.scopedView ? root.currentView : ""
                 onChanged: function(v) { if (v !== "") root.setView(v) }
               }
             }
@@ -730,7 +960,7 @@ Panel {
                   spacing: Style.space(4)
 
                   readonly property bool overdue: Model.isOverdue(modelData, root.now)
-                  readonly property bool editing: root.editingId === modelData.id
+                  readonly property bool editing: root.editingKey === modelData.key
 
                   CursorSurface {
                     width: parent.width
@@ -797,13 +1027,24 @@ Panel {
                       spacing: Style.space(8)
 
                       Text {
-                        visible: text !== "" && root.viewProjectId === 0
+                        visible: text !== "" && !Model.hasId(root.viewProjectId)
                         textFormat: Text.PlainText
-                        text: Model.projectTitle(root.projects, taskItem.modelData.project_id)
+                        text: Model.projectTitle(root.projects, taskItem.modelData.server, taskItem.modelData.project_id)
                         color: root.dim
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         width: Math.min(implicitWidth, Style.space(90))
+                        elide: Text.ElideRight
+                      }
+                      // Server tag in merged views when several instances are configured.
+                      Text {
+                        visible: root.multiServer && !root.scopedView
+                        textFormat: Text.PlainText
+                        text: root.serverName(taskItem.modelData.server)
+                        color: root.accent
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        width: Math.min(implicitWidth, Style.space(70))
                         elide: Text.ElideRight
                       }
                       Text {
@@ -856,57 +1097,147 @@ Panel {
           Column {
             width: parent.width
             spacing: Style.space(8)
-            visible: root.settingsOpen || root.serverUrl === ""
+            visible: root.settingsOpen || root.servers.length === 0
 
             PanelSeparator { foreground: root.foreground }
             PanelSectionHeader {
-              text: "SETTINGS"
+              text: "SERVERS"
               foreground: root.foreground
               fontFamily: root.fontFamily
+            }
+
+            Repeater {
+              model: root.servers
+              Column {
+                id: serverRow
+                required property var modelData
+                readonly property var st: root.stateOf(modelData.url)
+                width: column.width
+                spacing: Style.space(4)
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: root.serverName(serverRow.modelData.url)
+                    + (root.multiServer && serverRow.modelData.url === root.defaultServer ? "  (default)" : "")
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: (serverRow.modelData.kind === "macro" ? "Macro · " : "Vikunja · ")
+                    + Model.hostOf(serverRow.modelData.url) + " · " + (serverRow.st.auth === "signedIn"
+                    ? "signed in" + (serverRow.st.username !== "" ? " as " + serverRow.st.username : "")
+                    : (serverRow.st.auth === "signedOut" ? "not signed in" : "checking…"))
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+                Row {
+                  spacing: Style.space(8)
+                  Button {
+                    text: serverRow.st.auth === "signedIn" ? "Change token" : "Enter token"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.startTokenEntry(serverRow.modelData.url)
+                  }
+                  Button {
+                    visible: serverRow.st.auth === "signedIn"
+                    text: "Sign out"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.signOut(serverRow.modelData.url)
+                  }
+                  Button {
+                    visible: root.multiServer && serverRow.modelData.url !== root.defaultServer
+                    text: "Make default"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.setDefaultServer(serverRow.modelData.url)
+                  }
+                  Button {
+                    text: root.confirmRemoveUrl === serverRow.modelData.url ? "Really remove?" : "Remove"
+                    foreground: root.confirmRemoveUrl === serverRow.modelData.url ? root.urgent : root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.removeServer(serverRow.modelData.url)
+                  }
+                }
+              }
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.servers.length === 0 ? "Add your server:" : "Add another server:"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Row {
+              spacing: Style.space(6)
+              Text {
+                text: "Type:"
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
+              Button {
+                text: "Vikunja"
+                bordered: root.newServerKind === "vikunja"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.newServerKind = "vikunja"
+              }
+              Button {
+                text: "Macro"
+                bordered: root.newServerKind === "macro"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.newServerKind = "macro"
+              }
+            }
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+              TextField {
+                id: nameField
+                width: Style.space(110)
+                placeholderText: "Name (Work)"
+                Keys.onEscapePressed: function(event) { keyCatcher.forceActiveFocus(); event.accepted = true }
+                onAccepted: urlField.forceActiveFocus()
+              }
+              TextField {
+                id: urlField
+                width: parent.width - nameField.width - parent.spacing
+                placeholderText: root.newServerKind === "macro" ? "https://macro.example.org" : "https://vikunja.example.org"
+                Keys.onEscapePressed: function(event) { keyCatcher.forceActiveFocus(); event.accepted = true }
+                onAccepted: addServerBtn.clicked()
+              }
+            }
+            Button {
+              id: addServerBtn
+              text: "Add server"
+              bordered: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: {
+                if (root.addServer(nameField.text, urlField.text, root.newServerKind)) { nameField.text = ""; urlField.text = "" }
+              }
             }
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.authState === "signedIn"
-                ? "Signed in" + (root.username !== "" ? " as " + root.username : "") + ". More options (notifications, digest, default due time) live in Omarchy settings → bar → Vikunja Todos."
-                : "Server URL"
+              text: "Notifications, digest and default due time live in Omarchy settings → bar → Vikunja Todos. Per-server quick-add project: \"quickAddProjectId\" on a server entry in shell.json."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap
-            }
-            TextField {
-              id: urlField
-              width: parent.width
-              text: root.serverUrl
-              placeholderText: "https://vikunja.example.org"
-              Keys.onEscapePressed: function(event) { keyCatcher.forceActiveFocus(); event.accepted = true }
-              onAccepted: root.persistServerUrl(text)
-            }
-            Row {
-              spacing: Style.space(10)
-              Button {
-                text: "Save URL"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.persistServerUrl(urlField.text)
-              }
-              Button {
-                text: root.authState === "signedIn" ? "Change token" : "Enter token"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: {
-                  root.tokenEntryOpen = true
-                  Qt.callLater(function() { tokenField.forceActiveFocus() })
-                }
-              }
-              Button {
-                visible: root.authState === "signedIn"
-                text: "Sign out"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.signOut()
-              }
             }
           }
         }
@@ -930,7 +1261,7 @@ Panel {
       id: editor
       property var task: null
       property int priority: task ? task.priority : 0
-      property string projectValue: task ? "p:" + task.project_id : ""
+      property string projectValue: task ? Model.projectView(task.server, task.project_id) : ""
       readonly property bool anyFocus: titleField.activeFocus || dueField.activeFocus || descField.activeFocus
       spacing: Style.space(6)
       leftPadding: Style.space(8)
@@ -948,13 +1279,13 @@ Panel {
         if (descField.text !== task.description) fields.description = descField.text
         if (priority !== task.priority) fields.priority = priority
         var pid = Model.projectIdOf(projectValue)
-        if (pid > 0 && pid !== task.project_id) fields.project_id = pid
-        if (Object.keys(fields).length === 0) { root.editingId = 0; keyCatcher.forceActiveFocus(); return }
+        if (Model.hasId(pid) && String(pid) !== String(task.project_id)) fields.project_id = pid
+        if (Object.keys(fields).length === 0) { root.editingKey = ""; keyCatcher.forceActiveFocus(); return }
         root.saveEdit(task, fields)
       }
 
       function cancel() {
-        root.editingId = 0
+        root.editingKey = ""
         keyCatcher.forceActiveFocus()
       }
 
@@ -1018,7 +1349,9 @@ Panel {
         width: editor.innerWidth
         showLabel: false
         fontFamily: root.fontFamily
-        options: root.projectOptions
+        // Moving tasks between servers is not supported, so only
+        // the task's own server's projects are offered.
+        options: editor.task ? Model.serverProjectOptions(root.projects, editor.task.server, 0) : []
         value: editor.projectValue
         onChanged: function(v) { editor.projectValue = v }
       }
@@ -1036,11 +1369,11 @@ Panel {
           text: editor.task && editor.task.done ? "Reopen" : "Done"
           foreground: root.foreground
           fontFamily: root.fontFamily
-          onClicked: { root.toggleDone(editor.task); root.editingId = 0 }
+          onClicked: { root.toggleDone(editor.task); root.editingKey = "" }
         }
         Button {
-          text: root.confirmDeleteId === (editor.task ? editor.task.id : -1) ? "Really delete?" : "Delete"
-          foreground: root.confirmDeleteId === (editor.task ? editor.task.id : -1) ? root.urgent : root.foreground
+          text: root.confirmDeleteKey === (editor.task ? editor.task.key : "-") ? "Really delete?" : "Delete"
+          foreground: root.confirmDeleteKey === (editor.task ? editor.task.key : "-") ? root.urgent : root.foreground
           fontFamily: root.fontFamily
           onClicked: root.deleteTask(editor.task)
         }

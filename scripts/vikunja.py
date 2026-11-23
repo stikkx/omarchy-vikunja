@@ -19,7 +19,10 @@ Subcommands:
     add <server>        stdin {text, project_id, default_due}  quick-add
     update <server>     stdin {id, ...fields, due_text?}       merge + save
     delete <server>     stdin {id}
-    notify <server>     stdin {lead_minutes, digest_time}      due/reminder notifications
+    notify <server>     stdin {lead_minutes, digest_time, name?} due/reminder notifications
+
+Every command acts on one server; the panel calls it once per configured
+Vikunja instance. Tokens and notification state are keyed per server.
 """
 
 import datetime as dt
@@ -76,9 +79,19 @@ def norm_server(server):
 
 # ------------------------------------------------------------------- token ---
 
+def server_key(server):
+    """File-safe id for a server: host[_port][_path]. Host-only servers keep
+    the original (pre multi-instance) names so existing state carries over."""
+    u = urllib.parse.urlparse(server)
+    key = u.netloc.replace(":", "_") or "default"
+    path = u.path.strip("/")
+    if path:
+        key += "_" + re.sub(r"[^A-Za-z0-9.-]+", "_", path)
+    return key
+
+
 def _token_file(server):
-    host = urllib.parse.urlparse(server).netloc.replace(":", "_") or "default"
-    return os.path.join(CONF_DIR, "token-" + host)
+    return os.path.join(CONF_DIR, "token-" + server_key(server))
 
 
 def load_token(server):
@@ -145,43 +158,97 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-class Api:
+def _http(method, url, body=None, headers=None, timeout=TIMEOUT):
+    """One request. Returns (parsed_json_or_None, total_pages). Never follows
+    redirects, so the token only reaches the configured host."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with _opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            pages = resp.headers.get("x-pagination-total-pages")
+    except urllib.error.HTTPError as e:
+        msg = "HTTP %d" % e.code
+        try:
+            payload = json.loads(e.read())
+            msg = payload.get("message") or payload.get("error") or msg
+        except Exception:
+            pass
+        if e.code in (401, 403):
+            msg = "token rejected (%s) — sign in again" % msg
+        raise ApiError(msg, e.code)
+    except urllib.error.URLError as e:
+        raise ApiError("cannot reach %s (%s)" % (url, e.reason))
+    except TimeoutError:
+        raise ApiError("request to %s timed out" % url)
+    result = json.loads(raw) if raw else None
+    return result, int(pages) if pages and pages.isdigit() else 1
+
+
+class Backend:
+    """Per-server API. Subclasses map the shared commands onto one service
+    (Vikunja or Macro); every method returns the same slim shapes."""
+
+    kind = "vikunja"
+    app_name = "Vikunja"
+
     def __init__(self, server, token=None):
         self.server = server
-        self.base = server + "/api/v1"
         self.token = token if token is not None else load_token(server)
         if not self.token:
             raise ApiError("not signed in", 401)
+
+    # -- override points
+    def verify(self):
+        raise NotImplementedError
+
+    def projects(self):
+        return []
+
+    def open_tasks(self):
+        raise NotImplementedError
+
+    def default_project_id(self):
+        return 0
+
+    def create_task(self, parsed, project_id, default_time):
+        raise NotImplementedError
+
+    def update_task(self, payload):
+        raise NotImplementedError
+
+    def delete_task(self, task_id):
+        raise NotImplementedError
+
+    def web_url(self, task_id):
+        return "%s/tasks/%s" % (self.server, task_id)
+
+    def token_page(self):
+        return self.server
+
+
+def open_backend(server, kind, token=None):
+    return MacroBackend(server, token) if kind == "macro" else VikunjaBackend(server, token)
+
+
+class VikunjaBackend(Backend):
+    kind = "vikunja"
+
+    def __init__(self, server, token=None):
+        super().__init__(server, token)
+        self.base = server + "/api/v1"
 
     def call(self, method, path, body=None, query=None):
         url = self.base + path
         if query:
             url += "?" + urllib.parse.urlencode(query, doseq=True)
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Authorization", "Bearer " + self.token)
-        req.add_header("Accept", "application/json")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        try:
-            with _opener.open(req, timeout=TIMEOUT) as resp:
-                raw = resp.read()
-                pages = resp.headers.get("x-pagination-total-pages")
-        except urllib.error.HTTPError as e:
-            msg = "HTTP %d" % e.code
-            try:
-                msg = json.loads(e.read()).get("message") or msg
-            except Exception:
-                pass
-            if e.code in (401, 403):
-                msg = "token rejected (%s) — sign in again" % msg
-            raise ApiError(msg, e.code)
-        except urllib.error.URLError as e:
-            raise ApiError("cannot reach %s (%s)" % (self.server, e.reason))
-        except TimeoutError:
-            raise ApiError("request to %s timed out" % self.server)
-        result = json.loads(raw) if raw else None
-        return result, int(pages) if pages and pages.isdigit() else 1
+        res, pages = _http(method, url, body,
+                           {"Authorization": "Bearer " + self.token, "Accept": "application/json"})
+        return res, pages
 
     def get_all(self, path, query=None):
         q = dict(query or {})
@@ -194,6 +261,290 @@ class Api:
             if page >= pages or not res:
                 return items
             page += 1
+
+    # -- commands
+    def verify(self):
+        user, _ = self.call("GET", "/user")
+        return {"username": user.get("username", ""), "name": user.get("name", "")}
+
+    def projects(self):
+        return fetch_projects(self)
+
+    def open_tasks(self):
+        return fetch_open_tasks(self)
+
+    def default_project_id(self):
+        return default_project_id(self)
+
+    def token_page(self):
+        return self.server + "/user/settings/api-tokens"
+
+    def create_task(self, parsed, project_id, default_time):
+        if not project_id:
+            fail("no project to add the task to")
+        due = parsed["due"]
+        if due is None and (parsed.get("_default_due") == "today" or parsed["repeat_after"] or parsed["repeat_mode"]):
+            h, mi = parse_hhmm(default_time)
+            due = now_local().replace(hour=h, minute=mi, second=0, microsecond=0)
+            if due <= now_local():
+                due = due.replace(hour=23, minute=59)
+        body = {
+            "title": parsed["title"],
+            "priority": parsed["priority"],
+            "due_date": to_iso(due),
+            "repeat_after": parsed["repeat_after"],
+            "repeat_mode": parsed["repeat_mode"],
+        }
+        task, _ = self.call("PUT", "/projects/%d/tasks" % int(project_id), body)
+        attach_labels(self, task["id"], parsed["labels"])
+        if parsed["labels"]:
+            task, _ = self.call("GET", "/tasks/%d" % task["id"])
+        return slim_task(task)
+
+    def update_task(self, p):
+        task_id = int(p.get("id") or 0)
+        if not task_id:
+            fail("missing task id")
+        # Vikunja's update replaces the whole task, so fetch, merge, post back.
+        task, _ = self.call("GET", "/tasks/%d" % task_id)
+        for k in EDITABLE:
+            if k in p:
+                task[k] = p[k]
+        if "due_text" in p:
+            txt = (p.get("due_text") or "").strip()
+            if txt == "" or txt.lower() in ("none", "no", "-", "clear"):
+                task["due_date"] = NULL_DATE
+            else:
+                due, rest = parse_date_text(txt, parse_hhmm(p.get("default_time")))
+                if due is None:
+                    fail("could not understand due date '%s'" % txt)
+                task["due_date"] = to_iso(due)
+        if "due" in p:
+            task["due_date"] = to_iso(parse_iso(p["due"])) if p["due"] else NULL_DATE
+        saved, _ = self.call("POST", "/tasks/%d" % task_id, task)
+        return slim_task(saved)
+
+    def delete_task(self, task_id):
+        self.call("DELETE", "/tasks/%d" % int(task_id))
+
+
+# Macro system property definitions and options (crates/system_properties).
+MACRO_PROP_STATUS = "00000001-0000-0000-0000-000000000002"
+MACRO_PROP_PRIORITY = "00000001-0000-0000-0000-000000000003"
+MACRO_PROP_DUE = "00000001-0000-0000-0000-000000000004"
+MACRO_PROP_PROJECT = "00000001-0000-0000-0000-000000000014"
+MACRO_STATUS_NOT_STARTED = "00000001-0000-0000-0002-000000000001"
+MACRO_STATUS_COMPLETED = "00000001-0000-0000-0002-000000000004"
+MACRO_PRIORITY_OPTION = {
+    1: "00000001-0000-0000-0003-000000000001",
+    2: "00000001-0000-0000-0003-000000000001",
+    3: "00000001-0000-0000-0003-000000000002",
+    4: "00000001-0000-0000-0003-000000000003",
+    5: "00000001-0000-0000-0003-000000000004",
+}
+MACRO_PRIORITY_VALUE = {
+    "00000001-0000-0000-0003-000000000001": 2,
+    "00000001-0000-0000-0003-000000000002": 3,
+    "00000001-0000-0000-0003-000000000003": 4,
+    "00000001-0000-0000-0003-000000000004": 5,
+}
+
+
+class MacroBackend(Backend):
+    """Self-hosted Macro workspace: API under <server>/dss, tasks are documents
+    with sub-type `task`. Auth is a Settings → API Keys key (mak_…) sent as
+    x-macro-user-api-key, or a bearer token."""
+
+    kind = "macro"
+    app_name = "Macro"
+
+    def __init__(self, server, token=None):
+        super().__init__(server, token)
+        self.base = server + "/dss"
+
+    def call(self, method, path, body=None, query=None):
+        url = self.base + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query, doseq=True)
+        headers = {"Accept": "application/json"}
+        if self.token.startswith("mak_"):
+            headers["x-macro-user-api-key"] = self.token
+        else:
+            headers["Authorization"] = "Bearer " + self.token
+        res, _ = _http(method, url, body, headers)
+        return res
+
+    # -- commands
+    def verify(self):
+        self.call("POST", "/items/soup", {"limit": 1})
+        return {"username": "", "name": ""}
+
+    def token_page(self):
+        return self.server + "/app/settings/api-keys"
+
+    def web_url(self, task_id):
+        return "%s/app/task/%s" % (self.server, task_id)
+
+    def projects(self):
+        try:
+            data = self.call("GET", "/initiatives")
+        except ApiError:
+            return []
+        items = data.get("initiatives", data.get("items")) if isinstance(data, dict) else data
+        out = []
+        for p in items or []:
+            if not p.get("id"):
+                continue
+            out.append({"id": str(p["id"]), "title": p.get("name") or p.get("title") or "",
+                        "parent_project_id": 0, "hex_color": "", "is_archived": False,
+                        "is_favorite": False, "position": p.get("position") or 0})
+        return out
+
+    def open_tasks(self):
+        body = {
+            "document_filters": {"sub_types": ["task"], "task_filters": {"include_cbm_atm_nc": True}},
+            "limit": 500, "sort_method": "property",
+            "sort_property_definition_id": MACRO_PROP_DUE, "sort_direction": "asc",
+        }
+        data = self.call("POST", "/items/soup", body)
+        out = []
+        for it in (data or {}).get("items", []):
+            if it.get("tag") != "document":
+                continue
+            d = it.get("data") or {}
+            if (d.get("subType") or {}).get("type") != "task":
+                continue
+            out.append(self._slim(d))
+        return out
+
+    def _slim(self, d):
+        props = {}
+        for p in d.get("properties") or []:
+            props[(p.get("definition") or {}).get("id")] = p.get("value") or {}
+        done = bool((d.get("subType") or {}).get("is_completed"))
+        status = props.get(MACRO_PROP_STATUS) or {}
+        if status.get("type") == "SelectOption" and MACRO_STATUS_COMPLETED in (status.get("value") or []):
+            done = True
+        due = ""
+        dv = props.get(MACRO_PROP_DUE) or {}
+        if dv.get("type") == "Date" and dv.get("value"):
+            dd = parse_iso(dv["value"])
+            if dd:
+                due = dd.isoformat()
+        priority = 0
+        pv = props.get(MACRO_PROP_PRIORITY) or {}
+        if pv.get("type") == "SelectOption":
+            for oid in pv.get("value") or []:
+                if oid in MACRO_PRIORITY_VALUE:
+                    priority = MACRO_PRIORITY_VALUE[oid]
+        # The task's "Project" in Macro is the initiative property; the
+        # document's projectId is just the folder it is filed in.
+        project_id = ""
+        ref = props.get(MACRO_PROP_PROJECT) or {}
+        if ref.get("type") == "EntityReference":
+            for r in ref.get("value") or []:
+                if r.get("entity_type") == "INITIATIVE" and r.get("entity_id"):
+                    project_id = str(r["entity_id"])
+                    break
+        if not project_id and d.get("projectId"):
+            project_id = str(d["projectId"])
+        return {
+            "id": str(d.get("id")), "title": d.get("name") or "", "description": "",
+            "done": done, "due": due, "priority": priority,
+            "project_id": project_id,
+            "repeat_after": 0, "repeat_mode": 0, "percent_done": 0,
+            "identifier": "", "is_favorite": False, "labels": [], "reminders": [],
+        }
+
+    def get_task(self, task_id):
+        body = {"document_filters": {"document_ids": [str(task_id)]}, "limit": 1}
+        data = self.call("POST", "/items/soup", body)
+        for it in (data or {}).get("items", []):
+            if it.get("tag") == "document":
+                return self._slim(it.get("data") or {})
+        return {"id": str(task_id), "title": "", "description": "", "done": False, "due": "",
+                "priority": 0, "project_id": "", "repeat_after": 0, "repeat_mode": 0,
+                "percent_done": 0, "identifier": "", "is_favorite": False, "labels": [], "reminders": []}
+
+    def create_task(self, parsed, project_id, default_time):
+        values = []
+        if parsed["priority"] in MACRO_PRIORITY_OPTION:
+            values.append({"propertyId": MACRO_PROP_PRIORITY,
+                           "value": {"type": "select_option", "option_id": MACRO_PRIORITY_OPTION[parsed["priority"]]}})
+        due = parsed["due"]
+        if due is None and parsed.get("_default_due") == "today":
+            h, mi = parse_hhmm(default_time)
+            due = now_local().replace(hour=h, minute=mi, second=0, microsecond=0)
+            if due <= now_local():
+                due = due.replace(hour=23, minute=59)
+        if due:
+            values.append({"propertyId": MACRO_PROP_DUE,
+                           "value": {"type": "date", "value": to_iso(due), "has_time": True}})
+        if project_id:
+            values.append({"propertyId": MACRO_PROP_PROJECT,
+                           "value": {"type": "entity_reference",
+                                     "reference": {"entity_id": str(project_id), "entity_type": "INITIATIVE"}}})
+        if values:
+            values.insert(0, {"propertyId": MACRO_PROP_STATUS,
+                              "value": {"type": "select_option", "option_id": MACRO_STATUS_NOT_STARTED}})
+        body = {"taskName": parsed["title"], "markdown": None, "projectId": None,
+                "teamId": None, "propertyValues": values or None}
+        res = self.call("POST", "/documents/create_task", body) or {}
+        doc_id = res.get("documentId") or res.get("document_id")
+        if not doc_id:
+            fail("Macro did not return a task id")
+        return self.get_task(doc_id)
+
+    def _set_property(self, task_id, prop_id, value):
+        self.call("PUT", "/properties/entities/DOCUMENT/%s/%s" % (task_id, prop_id), {"value": value})
+
+    def _prio_value(self, priority):
+        oid = MACRO_PRIORITY_OPTION.get(int(priority or 0))
+        return {"type": "select_option", "option_id": oid} if oid else None
+
+    def _due_value(self, txt, p):
+        if txt == "" or txt.lower() in ("none", "no", "-", "clear"):
+            return None
+        due, rest = parse_date_text(txt, parse_hhmm(p.get("default_time")))
+        if due is None:
+            fail("could not understand due date '%s'" % txt)
+        return {"type": "date", "value": to_iso(due), "has_time": True}
+
+    def _write_markdown(self, task_id, text):
+        try:
+            cur = self.call("GET", "/documents/%s/markdown" % task_id) or {}
+            self.call("PUT", "/documents/%s/markdown" % task_id,
+                      {"markdown": text or "", "expectedRevision": cur.get("revision")})
+        except ApiError:
+            pass
+
+    def update_task(self, p):
+        task_id = str(p.get("id") or "")
+        if not task_id:
+            fail("missing task id")
+        if p.get("title"):
+            self.call("PATCH", "/documents/%s" % task_id, {"documentName": p["title"]})
+        if "description" in p:
+            self._write_markdown(task_id, p.get("description"))
+        if "due_text" in p:
+            self._set_property(task_id, MACRO_PROP_DUE, self._due_value((p.get("due_text") or "").strip(), p))
+        elif "due" in p:
+            self._set_property(task_id, MACRO_PROP_DUE,
+                               {"type": "date", "value": p["due"], "has_time": True} if p["due"] else None)
+        if "priority" in p:
+            self._set_property(task_id, MACRO_PROP_PRIORITY, self._prio_value(p["priority"]))
+        if p.get("project_id"):
+            self._set_property(task_id, MACRO_PROP_PROJECT,
+                               {"type": "entity_reference",
+                                "reference": {"entity_id": str(p["project_id"]), "entity_type": "INITIATIVE"}})
+        if "done" in p:
+            self._set_property(task_id, MACRO_PROP_STATUS,
+                               {"type": "select_option",
+                                "option_id": MACRO_STATUS_COMPLETED if p["done"] else MACRO_STATUS_NOT_STARTED})
+        return self.get_task(task_id)
+
+    def delete_task(self, task_id):
+        self.call("DELETE", "/documents/%s" % task_id)
 
 
 # ------------------------------------------------------------------- dates ---
@@ -498,13 +849,18 @@ def attach_labels(api, task_id, names):
 
 # --------------------------------------------------------------- commands ---
 
-def cmd_login(server):
-    print("Vikunja: " + server)
-    print("Create an API token in Vikunja → Settings → API Tokens with permissions")
-    print("for projects (read_all) and tasks + labels (all), then paste it here.")
+def cmd_login(kind, server):
+    name = "Macro" if kind == "macro" else "Vikunja"
+    print("%s: %s" % (name, server))
+    if kind == "macro":
+        print("Create an API key in Macro → Settings → API Keys, then paste it here.")
+    else:
+        print("Create an API token in Vikunja → Settings → API Tokens with permissions")
+        print("for projects (read_all) and tasks + labels (all), then paste it here.")
     print("Opening the token page in your browser…\n")
+    page = server + ("/app/settings/api-keys" if kind == "macro" else "/user/settings/api-tokens")
     try:
-        subprocess.Popen(["xdg-open", server + "/user/settings/api-tokens"],
+        subprocess.Popen(["xdg-open", page],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         pass
@@ -513,127 +869,87 @@ def cmd_login(server):
         print("No token entered.")
         return 1
     try:
-        user, _ = Api(server, token).call("GET", "/user")
+        who = open_backend(server, kind, token).verify()
     except ApiError as e:
         print("Token check failed: %s" % e)
         input("\nPress Enter to close…")
         return 1
     where = store_token(server, token)
-    print("\nSigned in as %s — token stored in %s." % (user.get("username", "?"),
-          "the GNOME keyring" if where == "keyring" else _token_file(server) + " (0600)"))
+    print("\nSigned in%s — token stored in %s." % (
+        (" as %s" % who.get("username")) if who.get("username") else "",
+        "the GNOME keyring" if where == "keyring" else _token_file(server) + " (0600)"))
     subprocess.run(["omarchy-shell", "-q", "stikkx.vikunja", "refresh"], capture_output=True)
     input("\nPress Enter to close…")
     return 0
 
 
-def cmd_set_token(server):
-    """stdin {token}: verify against /user, then store. Used by the panel."""
+def cmd_set_token(kind, server):
+    """stdin {token}: verify, then store. Used by the panel."""
     token = (read_payload().get("token") or "").strip()
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
     if not token:
         fail("paste a token first")
     try:
-        user, _ = Api(server, token).call("GET", "/user")
+        who = open_backend(server, kind, token).verify()
     except ApiError as e:
         fail("token check failed: %s" % e)
     where = store_token(server, token)
-    out({"ok": True, "username": user.get("username", ""), "storedIn": where})
+    out({"ok": True, "username": who.get("username", ""), "storedIn": where})
 
 
-def cmd_status(server):
+def cmd_status(kind, server):
     token = load_token(server)
     if not token:
         out({"ok": True, "signedIn": False})
         return
     try:
-        user, _ = Api(server, token).call("GET", "/user")
-        out({"ok": True, "signedIn": True, "username": user.get("username", ""),
-             "name": user.get("name", "")})
+        who = open_backend(server, kind, token).verify()
+        out({"ok": True, "signedIn": True, "username": who.get("username", ""),
+             "name": who.get("name", "")})
     except ApiError as e:
         out({"ok": True, "signedIn": e.status not in (401, 403), "error": str(e)})
 
 
 def cmd_sync(api):
-    projects = fetch_projects(api)
-    tasks = fetch_open_tasks(api)
-    out({"ok": True, "projects": projects, "tasks": tasks,
-         "defaultProjectId": default_project_id(api), "fetchedAt": now_local().isoformat()})
+    out({"ok": True, "projects": api.projects(), "tasks": api.open_tasks(),
+         "defaultProjectId": api.default_project_id(), "fetchedAt": now_local().isoformat()})
 
 
 def cmd_add(api, p):
     text = (p.get("text") or "").strip()
     if not text:
         fail("empty task")
-    projects = fetch_projects(api)
+    projects = api.projects()
     parsed = parse_quick_add(text, projects, parse_hhmm(p.get("default_time")))
     if not parsed["title"]:
         fail("task title is empty after parsing")
-    project_id = parsed["project_id"] or int(p.get("project_id") or 0) or default_project_id(api)
+    parsed["_default_due"] = p.get("default_due")
+    project_id = parsed["project_id"] or p.get("project_id") or api.default_project_id()
     if not project_id and projects:
         project_id = projects[0]["id"]
-    if not project_id:
-        fail("no project to add the task to")
-    due = parsed["due"]
-    if due is None and (p.get("default_due") == "today" or parsed["repeat_after"] or parsed["repeat_mode"]):
-        h, mi = parse_hhmm(p.get("default_time"))
-        due = now_local().replace(hour=h, minute=mi, second=0, microsecond=0)
-        if due <= now_local():
-            due = due.replace(hour=23, minute=59)
-    body = {
-        "title": parsed["title"],
-        "priority": parsed["priority"],
-        "due_date": to_iso(due),
-        "repeat_after": parsed["repeat_after"],
-        "repeat_mode": parsed["repeat_mode"],
-    }
-    task, _ = api.call("PUT", "/projects/%d/tasks" % project_id, body)
-    attach_labels(api, task["id"], parsed["labels"])
-    if parsed["labels"]:
-        task, _ = api.call("GET", "/tasks/%d" % task["id"])
-    out({"ok": True, "task": slim_task(task)})
+    out({"ok": True, "task": api.create_task(parsed, project_id, p.get("default_time"))})
 
 
 EDITABLE = ("title", "description", "done", "priority", "project_id", "is_favorite", "percent_done")
 
 
 def cmd_update(api, p):
-    task_id = int(p.get("id") or 0)
-    if not task_id:
-        fail("missing task id")
-    # Vikunja's update replaces the whole task, so fetch, merge, post back.
-    task, _ = api.call("GET", "/tasks/%d" % task_id)
-    for k in EDITABLE:
-        if k in p:
-            task[k] = p[k]
-    if "due_text" in p:
-        txt = (p.get("due_text") or "").strip()
-        if txt == "" or txt.lower() in ("none", "no", "-", "clear"):
-            task["due_date"] = NULL_DATE
-        else:
-            due, rest = parse_date_text(txt, parse_hhmm(p.get("default_time")))
-            if due is None:
-                fail("could not understand due date '%s'" % txt)
-            task["due_date"] = to_iso(due)
-    if "due" in p:
-        task["due_date"] = to_iso(parse_iso(p["due"])) if p["due"] else NULL_DATE
-    saved, _ = api.call("POST", "/tasks/%d" % task_id, task)
-    out({"ok": True, "task": slim_task(saved)})
+    out({"ok": True, "task": api.update_task(p)})
 
 
 def cmd_delete(api, p):
-    task_id = int(p.get("id") or 0)
+    task_id = p.get("id")
     if not task_id:
         fail("missing task id")
-    api.call("DELETE", "/tasks/%d" % task_id)
+    api.delete_task(task_id)
     out({"ok": True, "id": task_id})
 
 
 # ---------------------------------------------------------- notifications ---
 
 def state_file(server):
-    host = urllib.parse.urlparse(server).netloc.replace(":", "_") or "default"
-    return os.path.join(STATE_DIR, "notified-" + host + ".json")
+    return os.path.join(STATE_DIR, "notified-" + server_key(server) + ".json")
 
 
 class State:
@@ -680,19 +996,21 @@ def human_delta(target, now):
     return ("overdue by " + v) if past else ("in " + v)
 
 
-def spawn_notification(server, task, summary, body, urgency, key):
+def spawn_notification(api, task, summary, body, urgency, key):
     child = json.dumps({"task_id": task["id"], "summary": summary, "body": body,
-                        "urgency": urgency, "key": key})
-    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_notify-one", server, child],
+                        "urgency": urgency, "key": key, "kind": api.kind, "app": api.app_name})
+    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_notify-one", api.server, child],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
 
 
 def cmd_notify(api, p):
     lead = max(0, int(p.get("lead_minutes") or 0))
+    # Set by the panel when several Vikunja instances are configured.
+    name = (p.get("name") or "").strip()
     now = now_local()
-    tasks = fetch_open_tasks(api)
-    projects = {pr["id"]: pr["title"] for pr in fetch_projects(api)}
+    tasks = api.open_tasks()
+    projects = {str(pr["id"]): pr["title"] for pr in api.projects()}
     fired = 0
     with State(api.server) as st:
         sent, snooze = st.data["sent"], st.data["snooze"]
@@ -709,14 +1027,14 @@ def cmd_notify(api, p):
                 if rd and rd <= now and rd > now - dt.timedelta(hours=12):
                     events.append(("rem:" + r, rd))
             for suffix, when in events:
-                key = "%d:%s" % (t["id"], suffix)
+                key = "%s:%s" % (t["id"], suffix)
                 if key in sent and key not in snooze:
                     continue
                 if key in snooze and snooze[key] > now.timestamp():
                     continue
                 snooze.pop(key, None)
                 sent[key] = now.timestamp()
-                proj = projects.get(t["project_id"], "")
+                proj = projects.get(str(t["project_id"]), "")
                 if suffix.startswith("rem:"):
                     summary = "Reminder: " + t["title"]
                     body = "Due " + human_delta(due, now) if due else "Reminder"
@@ -725,8 +1043,10 @@ def cmd_notify(api, p):
                     body = human_delta(due, now).capitalize() + " · " + due.strftime("%a %H:%M")
                 if proj:
                     body += " · " + proj
+                if name:
+                    body += " · " + name
                 urgency = "critical" if (due and due <= now) or t["priority"] >= 4 else "normal"
-                spawn_notification(api.server, t, summary, body, urgency, key)
+                spawn_notification(api, t, summary, body, urgency, key)
                 fired += 1
 
         digest = None
@@ -744,7 +1064,9 @@ def cmd_notify(api, p):
                 title = "%d todo%s today" % (len(todays), "" if len(todays) == 1 else "s")
                 if overdue:
                     title += " (%d overdue)" % overdue
-                subprocess.Popen(["notify-send", "-a", "Vikunja", "-i", ICON, title, "\n".join(lines)],
+                if name:
+                    title = name + ": " + title
+                subprocess.Popen(["notify-send", "-a", api.app_name, "-i", ICON, title, "\n".join(lines)],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                 digest = len(todays)
 
@@ -756,7 +1078,8 @@ def cmd_notify(api, p):
 def cmd_notify_one(server, raw):
     """Detached child: show one notification and act on the chosen action."""
     n = json.loads(raw)
-    cmd = ["notify-send", "-a", "Vikunja", "-i", ICON, "-u", n["urgency"],
+    app = n.get("app") or "Vikunja"
+    cmd = ["notify-send", "-a", app, "-i", ICON, "-u", n["urgency"],
            "-A", "default=Open", "-A", "done=Done", "-A", "snooze=Snooze 1h", "-A", "open=Open",
            n["summary"], n["body"]]
     try:
@@ -766,43 +1089,51 @@ def cmd_notify_one(server, raw):
     action = r.stdout.strip()
     if action == "done":
         try:
-            api = Api(server)
-            task, _ = api.call("GET", "/tasks/%d" % n["task_id"])
-            task["done"] = True
-            api.call("POST", "/tasks/%d" % n["task_id"], task)
+            open_backend(server, n.get("kind") or "vikunja").update_task({"id": n["task_id"], "done": True})
         except ApiError as e:
-            subprocess.run(["notify-send", "-a", "Vikunja", "Could not complete task", str(e)])
+            subprocess.run(["notify-send", "-a", app, "Could not complete task", str(e)])
         subprocess.run(["omarchy-shell", "-q", "stikkx.vikunja", "refresh"], capture_output=True)
     elif action == "snooze":
         with State(server) as st:
             st.data["snooze"][n["key"]] = now_local().timestamp() + 3600
     elif action in ("open", "default"):
-        subprocess.run(["xdg-open", "%s/tasks/%d" % (server, n["task_id"])], capture_output=True)
+        subprocess.run(["xdg-open", open_backend(server, n.get("kind") or "vikunja").web_url(n["task_id"])],
+                       capture_output=True)
 
 
 # -------------------------------------------------------------------- main ---
 
 def main(argv):
-    if len(argv) < 3:
-        fail("usage: vikunja.py <command> <server>")
-    cmd, server = argv[1], norm_server(argv[2])
+    kind = "vikunja"
+    args = []
+    for a in argv[1:]:
+        if a.startswith("--kind="):
+            kind = a[7:].strip().lower() or "vikunja"
+        else:
+            args.append(a)
+    if kind not in ("vikunja", "macro"):
+        kind = "vikunja"
+    if len(args) < 2:
+        fail("usage: vikunja.py <command> <server> [args] [--kind=k]")
+    cmd, server = args[0], norm_server(args[1])
+    rest = args[2:]
     if cmd == "login":
-        return cmd_login(server)
+        return cmd_login(kind, server)
     if cmd == "logout":
         clear_token(server)
         out({"ok": True})
         return 0
     if cmd == "set-token":
-        cmd_set_token(server)
+        cmd_set_token(kind, server)
         return 0
     if cmd == "status":
-        cmd_status(server)
+        cmd_status(kind, server)
         return 0
     if cmd == "_notify-one":
-        cmd_notify_one(server, argv[3])
+        cmd_notify_one(server, rest[0])
         return 0
     if cmd == "parse":  # debugging aid: vikunja.py parse <server> "text"
-        res = parse_quick_add(argv[3], [], (17, 0))
+        res = parse_quick_add(rest[0] if rest else "", [], (17, 0))
         res["due"] = res["due"].isoformat() if res["due"] else None
         out({"ok": True, "parsed": res})
         return 0
@@ -812,7 +1143,7 @@ def main(argv):
         fail("unknown command " + cmd)
     payload = read_payload() if cmd != "sync" else {}
     try:
-        handlers[cmd](Api(server), payload)
+        handlers[cmd](open_backend(server, kind), payload)
     except ApiError as e:
         out({"ok": False, "error": str(e), "auth": e.status in (401, 403) or str(e) == "not signed in"})
     return 0
