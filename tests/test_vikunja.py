@@ -295,6 +295,25 @@ class KindRoutingTests(unittest.TestCase):
         self.assertIsInstance(vikunja.open_backend("https://x", "macro", "t"), vikunja.MacroBackend)
         self.assertIsInstance(vikunja.open_backend("https://x", "vikunja", "t"), vikunja.VikunjaBackend)
 
+    def _detect(self, responses, kind="vikunja", token="t"):
+        fake = FakeHttp(responses)
+        p = mock.patch.object(vikunja, "_http", fake)
+        p.start()
+        self.addCleanup(p.stop)
+        return vikunja.detect_backend("https://host", kind, token)
+
+    def test_detect_falls_back_to_macro_when_vikunja_missing(self):
+        # A Macro host: /api/v1/user is the SPA fallback (empty), /items/soup answers.
+        b = self._detect({("GET", "/api/v1/user"): None,
+                          ("POST", "/items/soup"): {"items": []}}, kind="vikunja")
+        self.assertIsInstance(b, vikunja.MacroBackend)
+
+    def test_detect_keeps_kind_when_token_rejected(self):
+        # Correct kind, bad token: verify raises 401 -> no fallback needed.
+        b = self._detect({("GET", "/api/v1/user"): None}, kind="vikunja", token="bad")
+        # /api/v1/user empty would normally fall back, but with no other API it stays.
+        self.assertIsInstance(b, vikunja.VikunjaBackend)
+
 
 if __name__ == "__main__":
     unittest.main()

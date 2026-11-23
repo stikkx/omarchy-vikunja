@@ -235,6 +235,26 @@ def open_backend(server, kind, token=None):
     return MacroBackend(server, token) if kind == "macro" else VikunjaBackend(server, token)
 
 
+def detect_backend(server, kind, token=None):
+    """Backend for `server`, self-correcting a missing or wrong `kind` by
+    probing the other API when the configured one is not there."""
+    b = open_backend(server, kind, token)
+    try:
+        b.verify()
+        return b
+    except ApiError as e:
+        if e.status in (401, 403):
+            return b
+    other = "macro" if kind == "vikunja" else "vikunja"
+    ob = open_backend(server, other, token)
+    try:
+        ob.verify()
+        return ob
+    except ApiError as e:
+        # The other API exists but rejected the token -> that is the real kind.
+        return ob if e.status in (401, 403) else b
+
+
 class VikunjaBackend(Backend):
     kind = "vikunja"
 
@@ -871,7 +891,7 @@ def cmd_login(kind, server):
         print("No token entered.")
         return 1
     try:
-        who = open_backend(server, kind, token).verify()
+        who = detect_backend(server, kind, token).verify()
     except ApiError as e:
         print("Token check failed: %s" % e)
         input("\nPress Enter to close…")
@@ -893,7 +913,7 @@ def cmd_set_token(kind, server):
     if not token:
         fail("paste a token first")
     try:
-        who = open_backend(server, kind, token).verify()
+        who = detect_backend(server, kind, token).verify()
     except ApiError as e:
         fail("token check failed: %s" % e)
     where = store_token(server, token)
@@ -906,7 +926,7 @@ def cmd_status(kind, server):
         out({"ok": True, "signedIn": False})
         return
     try:
-        who = open_backend(server, kind, token).verify()
+        who = detect_backend(server, kind, token).verify()
         out({"ok": True, "signedIn": True, "username": who.get("username", ""),
              "name": who.get("name", "")})
     except ApiError as e:
@@ -1091,7 +1111,7 @@ def cmd_notify_one(server, raw):
     action = r.stdout.strip()
     if action == "done":
         try:
-            open_backend(server, n.get("kind") or "vikunja").update_task({"id": n["task_id"], "done": True})
+            detect_backend(server, n.get("kind") or "vikunja").update_task({"id": n["task_id"], "done": True})
         except ApiError as e:
             subprocess.run(["notify-send", "-a", app, "Could not complete task", str(e)])
         subprocess.run(["omarchy-shell", "-q", "stikkx.vikunja", "refresh"], capture_output=True)
@@ -1145,7 +1165,7 @@ def main(argv):
         fail("unknown command " + cmd)
     payload = read_payload() if cmd != "sync" else {}
     try:
-        handlers[cmd](open_backend(server, kind), payload)
+        handlers[cmd](detect_backend(server, kind), payload)
     except ApiError as e:
         out({"ok": False, "error": str(e), "auth": e.status in (401, 403) or str(e) == "not signed in"})
     return 0
