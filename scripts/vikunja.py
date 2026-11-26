@@ -351,6 +351,7 @@ class VikunjaBackend(Backend):
 
 
 # Macro system property definitions and options (crates/system_properties).
+MACRO_PROP_ASSIGNEE = "00000001-0000-0000-0000-000000000001"
 MACRO_PROP_STATUS = "00000001-0000-0000-0000-000000000002"
 MACRO_PROP_PRIORITY = "00000001-0000-0000-0000-000000000003"
 MACRO_PROP_DUE = "00000001-0000-0000-0000-000000000004"
@@ -383,18 +384,35 @@ class MacroBackend(Backend):
     def __init__(self, server, token=None):
         super().__init__(server, token)
         self.base = server + "/dss"
+        self._me = None
 
-    def call(self, method, path, body=None, query=None):
-        url = self.base + path
-        if query:
-            url += "?" + urllib.parse.urlencode(query, doseq=True)
+    def _auth_headers(self):
         headers = {"Accept": "application/json"}
         if self.token.startswith("mak_"):
             headers["x-macro-user-api-key"] = self.token
         else:
             headers["Authorization"] = "Bearer " + self.token
-        res, _ = _http(method, url, body, headers)
+        return headers
+
+    def call(self, method, path, body=None, query=None):
+        url = self.base + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query, doseq=True)
+        res, _ = _http(method, url, body, self._auth_headers())
         return res
+
+    def user_id(self):
+        """The signed-in user's Macro entity id (used to assign tasks to "me"),
+        resolved from the auth service (<server>/auth/user/me) and cached.
+        Returns "" when it cannot be resolved, so tasks still work unassigned."""
+        if self._me is None:
+            try:
+                data, _ = _http("GET", self.server + "/auth/user/me", None,
+                                self._auth_headers())
+                self._me = str((data or {}).get("user_id") or "")
+            except ApiError:
+                self._me = ""
+        return self._me
 
     # -- commands
     def verify(self):
@@ -437,6 +455,11 @@ class MacroBackend(Backend):
             if (d.get("subType") or {}).get("type") != "task":
                 continue
             out.append(self._slim(d))
+        # Only my own todos: keep tasks assigned to the signed-in user. Falls
+        # back to the full list when the user id cannot be resolved.
+        me = self.user_id()
+        if me:
+            out = [t for t in out if me in t["assignees"]]
         return out
 
     def _slim(self, d):
@@ -470,10 +493,17 @@ class MacroBackend(Backend):
                     break
         if not project_id and d.get("projectId"):
             project_id = str(d["projectId"])
+        assignees = []
+        av = props.get(MACRO_PROP_ASSIGNEE) or {}
+        if av.get("type") == "EntityReference":
+            for r in av.get("value") or []:
+                if r.get("entity_type") == "USER" and r.get("entity_id"):
+                    assignees.append(str(r["entity_id"]))
         return {
             "id": str(d.get("id")), "title": d.get("name") or "", "description": "",
             "done": done, "due": due, "priority": priority,
             "project_id": project_id,
+            "assignees": assignees,
             "repeat_after": 0, "repeat_mode": 0, "percent_done": 0,
             "identifier": "", "is_favorite": False, "labels": [], "reminders": [],
         }
@@ -485,8 +515,9 @@ class MacroBackend(Backend):
             if it.get("tag") == "document":
                 return self._slim(it.get("data") or {})
         return {"id": str(task_id), "title": "", "description": "", "done": False, "due": "",
-                "priority": 0, "project_id": "", "repeat_after": 0, "repeat_mode": 0,
-                "percent_done": 0, "identifier": "", "is_favorite": False, "labels": [], "reminders": []}
+                "priority": 0, "project_id": "", "assignees": [], "repeat_after": 0,
+                "repeat_mode": 0, "percent_done": 0, "identifier": "", "is_favorite": False,
+                "labels": [], "reminders": []}
 
     def create_task(self, parsed, project_id, default_time):
         values = []
@@ -506,6 +537,11 @@ class MacroBackend(Backend):
             values.append({"propertyId": MACRO_PROP_PROJECT,
                            "value": {"type": "entity_reference",
                                      "reference": {"entity_id": str(project_id), "entity_type": "INITIATIVE"}}})
+        me = self.user_id()
+        if me:
+            values.append({"propertyId": MACRO_PROP_ASSIGNEE,
+                           "value": {"type": "multi_entity_reference",
+                                     "references": [{"entity_id": me, "entity_type": "USER"}]}})
         if values:
             values.insert(0, {"propertyId": MACRO_PROP_STATUS,
                               "value": {"type": "select_option", "option_id": MACRO_STATUS_NOT_STARTED}})

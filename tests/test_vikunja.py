@@ -289,6 +289,41 @@ class MacroBackendTests(Base):
                                          "hex_color": "", "is_archived": False, "is_favorite": False,
                                          "position": 0}])
 
+    def test_user_id_from_auth_service(self):
+        b = self.backend({("GET", "/auth/user/me"): {"user_id": "macro|me@example.org"}})
+        self.assertEqual(b.user_id(), "macro|me@example.org")
+        self.assertEqual(b.user_id(), "macro|me@example.org")  # cached, one call
+        self.assertEqual(sum(1 for c in self.fake.calls if c[1].endswith("/auth/user/me")), 1)
+
+    def test_user_id_empty_when_unavailable(self):
+        b = self.backend()  # no /auth/user/me fake -> ApiError -> ""
+        self.assertEqual(b.user_id(), "")
+
+    def test_create_task_assigns_me(self):
+        good, _ = self.soup_item()
+        b = self.backend({("POST", "/documents/create_task"): {"documentId": "doc-1"},
+                          ("POST", "/items/soup"): {"items": [good]},
+                          ("GET", "/auth/user/me"): {"user_id": "macro|me@example.org"}})
+        parsed = {"title": "Fix sign-in", "priority": 0, "due": None, "project_id": "",
+                  "labels": [], "repeat_after": 0, "repeat_mode": 0, "_default_due": "none"}
+        b.create_task(parsed, "", "17:00")
+        body = self.fake.last("/documents/create_task")[2]
+        by_prop = {v["propertyId"]: v["value"] for v in body["propertyValues"]}
+        ref = by_prop[vikunja.MACRO_PROP_ASSIGNEE]
+        self.assertEqual(ref["type"], "multi_entity_reference")
+        self.assertEqual(ref["references"], [{"entity_id": "macro|me@example.org", "entity_type": "USER"}])
+
+    def test_open_tasks_keeps_only_my_assignee(self):
+        mine, _ = self.soup_item(**{vikunja.MACRO_PROP_ASSIGNEE: {
+            "type": "EntityReference", "value": [{"entity_id": "macro|me@example.org", "entity_type": "USER"}]}})
+        other, _ = self.soup_item(**{vikunja.MACRO_PROP_ASSIGNEE: {
+            "type": "EntityReference", "value": [{"entity_id": "macro|you@example.org", "entity_type": "USER"}]}})
+        b = self.backend({("POST", "/items/soup"): {"items": [mine, other]},
+                          ("GET", "/auth/user/me"): {"user_id": "macro|me@example.org"}})
+        tasks = b.open_tasks()
+        self.assertEqual([t["id"] for t in tasks], ["doc-1"])
+        self.assertEqual(tasks[0]["assignees"], ["macro|me@example.org"])
+
 
 class KindRoutingTests(unittest.TestCase):
     def test_open_backend_picks_class(self):

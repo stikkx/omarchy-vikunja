@@ -68,6 +68,8 @@ Macro documents with sub-type `task`:
 
 - due date, priority (`!1`–`!5` → Low/Medium/High/Critical) and completion map
   onto Macro's system properties;
+- quick-added tasks are assigned to you, and the views/notifications only show
+  tasks assigned to you (both keyed off your API key via the auth service);
 - the project picker and `+Project` match Macro **initiatives** (a task's
   "Project" in Macro), fetched read-only;
 - not yet mapped: repeats, `*label`s and Macro reminders (Routines), so those
