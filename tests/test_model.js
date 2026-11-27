@@ -91,6 +91,15 @@ test("routeQuickAdd prefers exact match, then preferred server", () => {
   assert.strictEqual(M.routeQuickAdd("x +inbox", projects, A), A)
   assert.strictEqual(M.routeQuickAdd("x +nope", projects, A), "")
 })
+test("filterTasks hides completed tasks", () => {
+  const now = new Date()
+  const due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0).toISOString()
+  const tasks = [{ id: 1, server: A, due: due, done: false },
+                 { id: 2, server: A, due: due, done: true }]
+  eq(M.filterTasks(tasks, "all", now).map(t => t.id), [1])
+  eq(M.filterTasks(tasks, "today", now).map(t => t.id), [1])
+  eq(M.filterTasks(tasks, "week", now).map(t => t.id), [1])
+})
 
 if (failed) { console.log(failed + " failed"); process.exit(1) }
 console.log("all passed")

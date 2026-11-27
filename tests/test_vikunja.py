@@ -168,8 +168,9 @@ class FakeHttp:
 
     def __call__(self, method, url, body=None, headers=None, timeout=None):
         self.calls.append((method, url, body, headers or {}))
+        path = url.split("?", 1)[0]
         for (m, suffix), reply in self.responses.items():
-            if m == method and url.endswith(suffix):
+            if m == method and path.endswith(suffix):
                 return reply, 1
         raise vikunja.ApiError("no fake for %s %s" % (method, url), 500)
 
@@ -233,11 +234,12 @@ class MacroBackendTests(Base):
         b = self.backend({("POST", "/items/soup"): {"items": [good]}})
         self.assertEqual(b.open_tasks()[0]["project_id"], "init-from-prop")
 
-    def test_done_from_status_property(self):
+    def test_done_task_is_excluded_from_open_tasks(self):
         good, _ = self.soup_item(**{vikunja.MACRO_PROP_STATUS: {
             "type": "SelectOption", "value": [vikunja.MACRO_STATUS_COMPLETED]}})
         b = self.backend({("POST", "/items/soup"): {"items": [good]}})
-        self.assertTrue(b.open_tasks()[0]["done"])
+        self.assertEqual(b.open_tasks(), [])          # completed -> not listed
+        self.assertTrue(b.get_task("doc-1")["done"])  # still parsed as done
 
     def test_create_task_builds_properties(self):
         good, _ = self.soup_item()
@@ -323,6 +325,30 @@ class MacroBackendTests(Base):
         tasks = b.open_tasks()
         self.assertEqual([t["id"] for t in tasks], ["doc-1"])
         self.assertEqual(tasks[0]["assignees"], ["macro|me@example.org"])
+
+    def test_open_tasks_follows_cursor(self):
+        b = vikunja.MacroBackend(self.SERVER, "mak_test")
+        self.fake = FakeHttp({})
+        good, _ = self.soup_item()
+        second = {"tag": "document", "data": {"id": "doc-2", "name": "Second", "projectId": None,
+                  "subType": {"type": "task", "is_completed": False}, "properties": []}}
+        pages = [{"items": [good], "next_cursor": "cur1"}, {"items": [second], "next_cursor": None}]
+        box = {"n": 0}
+
+        def fake(method, url, body=None, headers=None, timeout=None):
+            self.fake.calls.append((method, url, body, headers or {}))
+            if url.split("?", 1)[0].endswith("/auth/user/me"):
+                return {}, 1
+            page = pages[min(box["n"], len(pages) - 1)]
+            box["n"] += 1
+            return page, 1
+
+        p = mock.patch.object(vikunja, "_http", fake)
+        p.start()
+        self.addCleanup(p.stop)
+        tasks = b.open_tasks()
+        self.assertEqual([t["id"] for t in tasks], ["doc-1", "doc-2"])
+        self.assertTrue(any("cursor=cur1" in c[1] for c in self.fake.calls))
 
 
 class KindRoutingTests(unittest.TestCase):

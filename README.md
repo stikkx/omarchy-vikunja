@@ -14,7 +14,8 @@ onto the same views; only tasks are supported for Macro so far
   anything is overdue. Left click toggles the panel, right click opens it
   with the quick-add field focused.
 - **Views**: Today (due today + overdue), Week (next 7 days), All, or any
-  project (nested projects indented).
+  project (nested projects indented). Ticking a task off hides it from the
+  list right away.
 - **Quick add** with Vikunja-style magic:
   `Pay rent 01.11. 9:00 !4 *finance +Home every month`
   - dates: `today` `tomorrow` `fri` `next week` `in 2 hours` `25.10.`

@@ -446,20 +446,25 @@ class MacroBackend(Backend):
             "limit": 500, "sort_method": "property",
             "sort_property_definition_id": MACRO_PROP_DUE, "sort_direction": "asc",
         }
-        data = self.call("POST", "/items/soup", body)
-        out = []
-        for it in (data or {}).get("items", []):
-            if it.get("tag") != "document":
-                continue
-            d = it.get("data") or {}
-            if (d.get("subType") or {}).get("type") != "task":
-                continue
-            out.append(self._slim(d))
-        # Only my own todos: keep tasks assigned to the signed-in user. Falls
-        # back to the full list when the user id cannot be resolved.
+        out, cursor = [], None
+        for _ in range(60):  # the soup caps at 500/page; follow next_cursor
+            data = self.call("POST", "/items/soup", body,
+                             {"cursor": cursor} if cursor else None)
+            for it in (data or {}).get("items", []):
+                if it.get("tag") != "document":
+                    continue
+                d = it.get("data") or {}
+                if (d.get("subType") or {}).get("type") != "task":
+                    continue
+                out.append(self._slim(d))
+            cursor = (data or {}).get("next_cursor")
+            if not cursor:
+                break
+        # Only my own open todos: drop completed tasks and tasks assigned to
+        # other people. Falls back to the full list when the user id cannot be
+        # resolved.
         me = self.user_id()
-        if me:
-            out = [t for t in out if me in t["assignees"]]
+        out = [t for t in out if not t["done"] and (not me or me in t["assignees"])]
         return out
 
     def _slim(self, d):

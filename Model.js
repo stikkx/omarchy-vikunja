@@ -158,9 +158,12 @@ function compareTasks(a, b) {
   return a.id - b.id
 }
 
+// Completed tasks are hidden; dated tasks first by due date, then undated by
+// priority, then id.
 function filterTasks(tasks, view, now) {
   var out = []
   for (var i = 0; i < tasks.length; i++) {
+    if (tasks[i].done) continue
     if (inView(tasks[i], view, now)) out.push(tasks[i])
   }
   out.sort(compareTasks)
